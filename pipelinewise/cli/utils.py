@@ -263,7 +263,7 @@ def load_yaml(yaml_file, vault_secret=None):
                         loader.set_vault_secrets(vault.secrets)
                     try:
                         # Load the Jinja-rendered string rather than the raw file on disk
-                        data = loader.load(rendered_contents, file_name=yaml_file)
+                        data = loader.load(rendered_contents, file_name=os.path.abspath(yaml_file))
                     except Exception as exc:
                         raise Exception(
                             f'Error when loading YAML config at {yaml_file} {exc}'
