@@ -25,6 +25,7 @@ from ansible.module_utils.common._collections_compat import Mapping
 from ansible.parsing.dataloader import DataLoader
 from ansible.parsing.vault import VaultLib, get_file_vault_secret, is_encrypted_file
 from ansible.parsing.yaml.loader import AnsibleLoader
+from ansible.parsing.dataloader import DataLoader
 from ansible.parsing.yaml.objects import AnsibleMapping, AnsibleVaultEncryptedUnicode
 
 from . import tap_properties
@@ -252,15 +253,19 @@ def load_yaml(yaml_file, vault_secret=None):
             # Render environment variables using jinja templates
             contents = stream.read()
             template = Template(contents)
-            stream = StringIO(template.render(env_var=os.environ))
+            rendered_contents = template.render(env_var=os.environ)
+            stream = StringIO(rendered_contents)
             try:
                 if is_encrypted_file(stream):
                     file_data = stream.read()
                     data = yaml.safe_load(vault.decrypt(file_data, None))
                 else:
-                    loader = AnsibleLoader(stream, None, vault.secrets)
+                    loader = DataLoader()
+                    if vault_secret:
+                        loader.set_vault_secrets(vault.secrets)
                     try:
-                        data = loader.get_single_data()
+                        # Load the Jinja-rendered string rather than the raw file on disk
+                        data = loader.load(rendered_contents, file_name=yaml_file)
                     except Exception as exc:
                         raise Exception(
                             f'Error when loading YAML config at {yaml_file} {exc}'
