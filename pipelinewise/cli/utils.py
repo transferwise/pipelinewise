@@ -270,8 +270,6 @@ def load_yaml(yaml_file, vault_secret=None):
                         raise Exception(
                             f'Error when loading YAML config at {yaml_file} {exc}'
                         ) from exc
-                    finally:
-                        loader.dispose()
             except yaml.YAMLError as exc:
                 raise Exception(
                     f'Error when loading YAML config at {yaml_file} {exc}'
