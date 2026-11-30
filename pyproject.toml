@@ -50,3 +50,6 @@ max-complexity = 15
 # The former root complexity gate inspected production code only.
 "tests/**/*.py" = ["C901"]
 "tests/units/cli/test_cli.py" = ["E501"]
+
+[tool.pytest.ini_options]
+addopts = "-p no:logging"
