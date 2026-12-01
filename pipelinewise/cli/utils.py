@@ -229,6 +229,17 @@ def get_tap_target_names(yaml_dir):
     return tap_yamls, target_yamls
 
 
+def _untag_vault_values(obj):
+    """Recursively convert Ansible 2.19+ EncryptedString / AnsibleMapping objects to plain Python types."""
+    if isinstance(obj, dict):
+        return {str(k): _untag_vault_values(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_untag_vault_values(item) for item in obj]
+    if isinstance(obj, str) and type(obj) is not str:
+        return str(obj)
+    return obj
+
+
 def load_yaml(yaml_file, vault_secret=None):
     """
     Load a YAML file into a python dictionary.
@@ -238,12 +249,15 @@ def load_yaml(yaml_file, vault_secret=None):
     encryption is ideal to store passwords or encrypt the entire file
     with sensitive data if required.
     """
-    vault = VaultLib()
-
+    loader = DataLoader()
+    secrets = []
     if vault_secret:
-        secret_file = get_file_vault_secret(filename=vault_secret, loader=DataLoader())
+        secret_file = get_file_vault_secret(filename=vault_secret, loader=loader)
         secret_file.load()
-        vault.secrets = [('default', secret_file)]
+        secrets = [('default', secret_file)]
+        loader.set_vault_secrets(secrets)
+
+    vault = VaultLib(secrets)
 
     data = None
     if os.path.isfile(yaml_file):
@@ -258,11 +272,7 @@ def load_yaml(yaml_file, vault_secret=None):
                     file_data = stream.read()
                     data = yaml.safe_load(vault.decrypt(file_data, None))
                 else:
-                    loader = DataLoader()
-                    if vault_secret:
-                        loader.set_vault_secrets(vault.secrets)
                     try:
-                        # Load the Jinja-rendered string rather than the raw file on disk
                         data = loader.load(rendered_contents, file_name=os.path.abspath(yaml_file))
                     except Exception as exc:
                         raise Exception(
@@ -275,10 +285,7 @@ def load_yaml(yaml_file, vault_secret=None):
     else:
         LOGGER.debug('No file at %s', yaml_file)
 
-    if isinstance(data, AnsibleMapping):
-        data = dict(data)
-
-    return data
+    return _untag_vault_values(data)
 
 
 def vault_encrypt(plaintext, secret):
