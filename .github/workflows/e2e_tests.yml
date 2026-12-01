@@ -366,6 +366,7 @@ jobs:
         run: |
           set -f
           docker exec -t \
+          -e ANSIBLE_DEPRECATION_WARNINGS=$ANSIBLE_DEPRECATION_WARNINGS \
           -e TARGET_SNOWFLAKE_ACCOUNT=$TARGET_SNOWFLAKE_ACCOUNT \
           -e TARGET_SNOWFLAKE_AWS_ACCESS_KEY=$TARGET_SNOWFLAKE_AWS_ACCESS_KEY \
           -e TARGET_SNOWFLAKE_AWS_SECRET_ACCESS_KEY=$TARGET_SNOWFLAKE_AWS_SECRET_ACCESS_KEY \
@@ -388,6 +389,7 @@ jobs:
         if: steps.check.outcome == 'failure' && matrix.connector_test_paths != ''
         run: |
           docker exec \
+          -e ANSIBLE_DEPRECATION_WARNINGS \
           -e TARGET_SNOWFLAKE_ACCOUNT \
           -e TARGET_SNOWFLAKE_AWS_ACCESS_KEY \
           -e TARGET_SNOWFLAKE_AWS_SECRET_ACCESS_KEY \
