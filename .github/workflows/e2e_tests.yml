@@ -80,6 +80,7 @@ jobs:
         if: steps.check.outcome == 'failure'
         run: |
           docker exec -t \
+          -e ANSIBLE_DEPRECATION_WARNINGS=$ANSIBLE_DEPRECATION_WARNINGS \
           -e TAP_S3_CSV_AWS_KEY=$TAP_S3_CSV_AWS_KEY \
           -e TAP_S3_CSV_AWS_SECRET_ACCESS_KEY=$TAP_S3_CSV_AWS_SECRET_ACCESS_KEY \
           -e TAP_S3_CSV_BUCKET=$TAP_S3_CSV_BUCKET \
@@ -96,7 +97,7 @@ jobs:
 
       - name: Run SQL source and PostgreSQL target decimal integrations
         if: steps.check.outcome == 'failure'
-        run: docker exec pipelinewise bash scripts/test_decimal_connectors.sh postgres
+        run: docker exec -e ANSIBLE_DEPRECATION_WARNINGS pipelinewise bash scripts/test_decimal_connectors.sh postgres
 
   e2e_tests_snowflake:
     name: ${{ matrix.check_name }}
