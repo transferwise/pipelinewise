@@ -23,9 +23,8 @@ from ansible.errors import AnsibleError
 from ansible.module_utils._text import to_text
 from ansible.module_utils.common._collections_compat import Mapping
 from ansible.parsing.dataloader import DataLoader
-from ansible.parsing.vault import VaultLib, get_file_vault_secret, is_encrypted_file
-from ansible.parsing.yaml.loader import AnsibleLoader
-from ansible.parsing.yaml.objects import AnsibleMapping, AnsibleVaultEncryptedUnicode
+from ansible.parsing.vault import EncryptedString, VaultHelper, VaultLib, get_file_vault_secret, is_encrypted_file
+from ansible.parsing.yaml.objects import AnsibleVaultEncryptedUnicode
 
 from . import tap_properties
 from .errors import InvalidConfigException
@@ -230,6 +229,19 @@ def get_tap_target_names(yaml_dir):
     return tap_yamls, target_yamls
 
 
+def _untag_vault_values(obj, vault: VaultLib):
+    """Decrypt inline Vault values and convert Ansible YAML containers to plain Python types."""
+    if isinstance(obj, EncryptedString):
+        return to_text(vault.decrypt(VaultHelper.get_ciphertext(obj, with_tags=False)))
+    if isinstance(obj, dict):
+        return {_untag_vault_values(k, vault): _untag_vault_values(v, vault) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_untag_vault_values(item, vault) for item in obj]
+    if isinstance(obj, str) and type(obj) is not str:
+        return str(obj)
+    return obj
+
+
 def load_yaml(yaml_file, vault_secret=None):
     """
     Load a YAML file into a python dictionary.
@@ -239,12 +251,15 @@ def load_yaml(yaml_file, vault_secret=None):
     encryption is ideal to store passwords or encrypt the entire file
     with sensitive data if required.
     """
-    vault = VaultLib()
-
+    loader = DataLoader()
+    secrets = []
     if vault_secret:
-        secret_file = get_file_vault_secret(filename=vault_secret, loader=DataLoader())
+        secret_file = get_file_vault_secret(filename=vault_secret, loader=loader)
         secret_file.load()
-        vault.secrets = [('default', secret_file)]
+        secrets = [('default', secret_file)]
+        loader.set_vault_secrets(secrets)
+
+    vault = VaultLib(secrets)
 
     data = None
     if os.path.isfile(yaml_file):
@@ -252,21 +267,19 @@ def load_yaml(yaml_file, vault_secret=None):
             # Render environment variables using jinja templates
             contents = stream.read()
             template = Template(contents)
-            stream = StringIO(template.render(env_var=os.environ))
+            rendered_contents = template.render(env_var=os.environ)
+            stream = StringIO(rendered_contents)
             try:
                 if is_encrypted_file(stream):
                     file_data = stream.read()
-                    data = yaml.safe_load(vault.decrypt(file_data, None))
+                    data = yaml.safe_load(vault.decrypt(file_data))
                 else:
-                    loader = AnsibleLoader(stream, None, vault.secrets)
                     try:
-                        data = loader.get_single_data()
+                        data = loader.load(rendered_contents, file_name=os.path.abspath(yaml_file), show_content=False)
                     except Exception as exc:
                         raise Exception(
                             f'Error when loading YAML config at {yaml_file} {exc}'
                         ) from exc
-                    finally:
-                        loader.dispose()
             except yaml.YAMLError as exc:
                 raise Exception(
                     f'Error when loading YAML config at {yaml_file} {exc}'
@@ -274,10 +287,7 @@ def load_yaml(yaml_file, vault_secret=None):
     else:
         LOGGER.debug('No file at %s', yaml_file)
 
-    if isinstance(data, AnsibleMapping):
-        data = dict(data)
-
-    return data
+    return _untag_vault_values(data, vault)
 
 
 def vault_encrypt(plaintext, secret):
