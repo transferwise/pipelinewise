@@ -47,6 +47,14 @@ Symptom index
        <troubleshooting_postgres_final_feedback>`
      - PostgreSQL to Snowflake
      - Target final load, saved state, and source feedback confirmation.
+   * - :ref:`YugabyteDB final acknowledgement is skipped or times out
+       <troubleshooting_yugabyte_final_feedback>`
+     - YugabyteDB to Snowflake or PostgreSQL
+     - New-slot confirmation, target final load, and slot feedback confirmation.
+   * - :ref:`YugabyteDB logs have been garbage collected
+       <troubleshooting_yugabyte_wal_garbage_collected>`
+     - YugabyteDB LOG_BASED
+     - Per-tablet slot checkpoints, WAL retention, and slot rebuild.
    * - :ref:`Recovery conflict <troubleshooting_postgres_recovery_conflict>`
      - PostgreSQL replica reads
      - Standby replay delay settings.
@@ -410,6 +418,50 @@ state from retained WAL before delivering later transactions. Compare
 ``restart_lsn`` and ``confirmed_flush_lsn`` with the target checkpoint to
 distinguish old decoding history from unreported target progress. Their byte
 distances are WAL address ranges, not physical disk-read measurements.
+
+.. _troubleshooting_yugabyte_final_feedback:
+
+YugabyteDB final acknowledgement is skipped or times out
+""""""""""""""""""""""""""""""""""""""""""""""""""""""""
+
+Managed YugabyteDB runs into Snowflake or PostgreSQL keep their replication
+connection open after they reach their boundary. The target must finish its
+final load and acknowledge its checkpoint before the tap confirms it to the
+slot. See :ref:`yugabyte_final_feedback`.
+
+If the log says the slot has not confirmed a position yet, the slot still reports
+``confirmed_flush_lsn`` as ``0/2``. This is expected for the first few runs after
+FastSync creates a slot. The run acknowledges its checkpoint at the start of the
+next run instead. No action is needed.
+
+If confirmation times out, compare Snowflake load completion, state-file write
+errors and the tap's ``Confirming final write`` line in the same UTC interval.
+Then check connectivity to YugabyteDB. Finalization has a ten-minute deadline.
+An unconfirmed acknowledgement logs a warning but does not fail the run. The
+next run resumes from the durable target state.
+
+.. _troubleshooting_yugabyte_wal_garbage_collected:
+
+YugabyteDB logs have been garbage collected
+"""""""""""""""""""""""""""""""""""""""""""
+
+Every run fails with an error like ``The logs from index 28279 have been
+garbage collected and cannot be read``. The tablet in the error is often
+``00000000000000000000000000000000``, the master ``sys.catalog`` tablet.
+
+The slot's saved checkpoint for that tablet did not move for longer than
+``cdc_wal_retention_time_secs``, so YugabyteDB deleted the WAL the slot still
+needed. ``pg_replication_slots`` can look healthy until then, because the
+slot's restart position moves separately from per-tablet checkpoints. See
+:ref:`yugabyte_final_feedback` for how the tap keeps checkpoints moving and how
+to check them.
+
+The slot cannot recover. To recover:
+
+#. Drop the slot.
+#. Run FastSync for the tap's tables, which creates a new slot.
+#. Confirm that the run logs show ``Held replication session`` after the first
+   few runs, and that the slot's checkpoints rise from run to run.
 
 .. _troubleshooting_postgres_logical_decoding_spill:
 

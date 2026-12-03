@@ -1,5 +1,6 @@
 from pipelinewise.fastsync import yugabyte_to_snowflake
 from tests.end_to_end.helpers import assertions
+from tests.end_to_end.helpers.yugabyte_recovery import assert_final_feedback_holds
 from tests.end_to_end.target_snowflake.tap_yugabyte import (
     TapYugabyte,
     yugabyte_initial_state_expectations,
@@ -105,3 +106,9 @@ class TestReplicateYugabyteToSF(TapYugabyte):
             "WHERE \"CVARCHAR\" = 'insert after alter table';"
         )[0]
         self.assertEqual(result, ('this is renamed column', True))
+
+        # 4. A run that reaches its boundary confirms its own checkpoint after Snowflake loads, then holds the
+        # session so YugabyteDB saves per-tablet checkpoints.
+        assert_final_feedback_holds(
+            self.e2e_env, self.target_id, self.tap_id,
+            'INSERT INTO logical1.logical1_table1 (cvarchar) VALUES (\'final feedback ticker\')')

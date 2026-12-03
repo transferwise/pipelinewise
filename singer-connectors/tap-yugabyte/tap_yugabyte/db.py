@@ -90,7 +90,7 @@ def prepare_view_column_sql(c, properties=None):
     return prepare_columns_sql(c)
 
 
-def open_connection(conn_config, logical_replication=False):
+def open_connection(conn_config, logical_replication=False, *, connect_timeout: int = 30):
     """Open a psycopg2 connection to YSQL, optionally as a logical replication connection."""
     cfg = {
         'application_name': 'pipelinewise',
@@ -99,7 +99,7 @@ def open_connection(conn_config, logical_replication=False):
         'user': conn_config['user'],
         'password': conn_config['password'],
         'port': conn_config['port'],
-        'connect_timeout': 30
+        'connect_timeout': connect_timeout
     }
 
     if conn_config.get('sslmode'):

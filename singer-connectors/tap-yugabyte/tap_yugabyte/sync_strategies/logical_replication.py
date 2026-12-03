@@ -22,14 +22,19 @@ import tap_yugabyte.sync_strategies.common as sync_common
 from tap_yugabyte.stream_utils import refresh_streams_schema
 from tap_yugabyte.discovery_utils import (
     FLOAT_ARRAY_TYPES, Column, allow_nonfinite_float_array_items, schema_for_column)
+from tap_yugabyte.final_feedback import (
+    SLOT_FEEDBACK_LSN_OFFSET as SLOT_FEEDBACK_LSN_OFFSET,  # Re-exported for callers and tests.
+    FinalFeedbackCoordinator,
+    minimum_acknowledged_lsn as _minimum_acknowledged_lsn,
+    read_target_acknowledged_lsn as _read_target_acknowledged_lsn,
+    slot_has_confirmed_position as _slot_has_confirmed_position,
+    slot_lsn as _slot_lsn,
+)
 
 LOGGER = singer.get_logger('tap_yugabyte')
 
 UPDATE_BOOKMARK_PERIOD = 10000
 FEEDBACK_POLL_INTERVAL = 10
-# The next transaction's HybridTime can equal a COMMIT LSN (commit HT + 1), so a feedback or START_REPLICATION position
-# at or one below it can skip that transaction; two below replays one acknowledged transaction instead.
-SLOT_FEEDBACK_LSN_OFFSET = 2
 FALLBACK_DATETIME = '9999-12-31T23:59:59.999+00:00'
 FALLBACK_DATE = '9999-12-31T00:00:00+00:00'
 # psycopg2-yugabytedb 2.9.3.5 and 2.9.3.5.post1 replace the configured port with 5433 on replication connections.
@@ -725,40 +730,11 @@ def streams_to_wal2json_tables(streams):
     return ','.join(tables)
 
 
-def _minimum_acknowledged_lsn(state, logical_streams):
-    """Return the oldest valid target-acknowledged LSN across logical streams."""
-    acknowledged_lsns = [
-        get_bookmark(state, stream['tap_stream_id'], 'lsn')
-        for stream in logical_streams
-    ]
-    if not acknowledged_lsns or any(
-            isinstance(lsn, bool) or not isinstance(lsn, int) or lsn < 0
-            for lsn in acknowledged_lsns):
-        raise ValueError('State does not contain a valid LSN for every logical stream')
-    return min(acknowledged_lsns)
-
-
-def _read_target_acknowledged_lsn(state_file, logical_streams, previous_safe_lsn):
-    """Read a target acknowledgement without accepting invalid or regressing state."""
-    try:
-        with open(state_file, mode='r', encoding='utf-8') as fh:
-            target_state = json.load(fh)
-        return max(previous_safe_lsn, _minimum_acknowledged_lsn(target_state, logical_streams))
-    except (AttributeError, KeyError, OSError, TypeError, UnicodeError, ValueError):
-        LOGGER.debug('Unable to open and parse %s', state_file)
-        return previous_safe_lsn
-
-
 def _write_lsn_state(state, logical_streams, lsn):
     for stream in logical_streams:
         state = singer.write_bookmark(state, stream['tap_stream_id'], 'lsn', lsn)
     singer.write_message(singer.StateMessage(value=copy.deepcopy(state)))
     return state
-
-
-def _slot_lsn(acknowledged_lsn):
-    """Return the slot position that confirms only transactions committed before the target-acknowledged LSN."""
-    return max(acknowledged_lsn - SLOT_FEEDBACK_LSN_OFFSET, 0)
 
 
 def _send_slot_feedback(cur, acknowledged_lsn):
@@ -807,7 +783,8 @@ def wal2json_options(logical_streams, conn_info):
     return options
 
 
-def sync_tables(conn_info, logical_streams, state, end_lsn, state_file):  # noqa: C901
+def sync_tables(conn_info, logical_streams, state, end_lsn, state_file,  # noqa: C901
+                final_feedback: FinalFeedbackCoordinator | None = None):
     target_acknowledged_lsn = _minimum_acknowledged_lsn(state, logical_streams)
     initial_stream_lsns = {
         stream['tap_stream_id']: get_bookmark(state, stream['tap_stream_id'], 'lsn')
@@ -817,6 +794,10 @@ def sync_tables(conn_info, logical_streams, state, end_lsn, state_file):  # noqa
     lsn_to_flush = None
     time_extracted = utils.now()
     slot = locate_replication_slot(conn_info)
+    if final_feedback is not None and not _slot_has_confirmed_position(conn_info, slot):
+        LOGGER.info('Replication slot %s has not confirmed a position yet, so this run leaves its final '
+                    'acknowledgement to the next run', slot)
+        final_feedback = None
     last_committed_lsn = None
     lsn_currently_processing = None
     first_received_lsn = None
@@ -861,6 +842,8 @@ def sync_tables(conn_info, logical_streams, state, end_lsn, state_file):  # noqa
 
     lsn_received_timestamp = datetime.datetime.now(datetime.UTC)
     poll_timestamp = datetime.datetime.now(datetime.UTC)
+    completed_boundary_stop = False
+    retained = False
 
     try:
         while True:
@@ -891,6 +874,8 @@ def sync_tables(conn_info, logical_streams, state, end_lsn, state_file):  # noqa
                     LOGGER.info('Breaking - latest wal message %s is past end_lsn %s',
                                 msg.data_start,
                                 end_lsn)
+                    # Virtual WAL streams in commit order, so every transaction committed by end_lsn was delivered.
+                    completed_boundary_stop = True
                     break
 
                 message_payload = _decode_wal_payload(msg, conn_info, slot)
@@ -956,18 +941,28 @@ def sync_tables(conn_info, logical_streams, state, end_lsn, state_file):  # noqa
     finally:
         active_error = sys.exception()
         close_error = None
-        for resource in (cur, conn):
-            try:
-                resource.close()
-            except Exception as exc:  # A close failure must not replace the replication failure.
-                LOGGER.warning('Unable to close replication resource: %s', type(exc).__name__)
-                if close_error is None:
-                    close_error = exc
-        # Row bookmarks may include an incomplete transaction; only observed commits can advance them.
-        for stream_id, initial_lsn in initial_stream_lsns.items():
-            checkpoint_lsn = max(initial_lsn, last_committed_lsn or 0, target_acknowledged_lsn)
-            state = singer.write_bookmark(state, stream_id, 'lsn', checkpoint_lsn)
-        singer.write_message(singer.StateMessage(value=copy.deepcopy(state)))
+        try:
+            # Row bookmarks may include an incomplete transaction; only observed commits can advance them.
+            checkpoint_lsns = []
+            for stream_id, initial_lsn in initial_stream_lsns.items():
+                checkpoint_lsn = max(initial_lsn, last_committed_lsn or 0, target_acknowledged_lsn)
+                checkpoint_lsns.append(checkpoint_lsn)
+                state = singer.write_bookmark(state, stream_id, 'lsn', checkpoint_lsn)
+            singer.write_message(singer.StateMessage(value=copy.deepcopy(state)))
+            # Like tap-postgres, hand off only a run that reached its boundary after consuming a commit.
+            if (active_error is None and final_feedback is not None
+                    and completed_boundary_stop and last_committed_lsn is not None):
+                final_feedback.retain(conn, cur, conn_info, logical_streams, min(checkpoint_lsns), slot)
+                retained = True
+        finally:
+            if not retained:
+                for resource in (cur, conn):
+                    try:
+                        resource.close()
+                    except Exception as exc:  # A close failure must not replace the replication failure.
+                        LOGGER.warning('Unable to close replication resource: %s', type(exc).__name__)
+                        if close_error is None:
+                            close_error = exc
         if active_error is None and close_error is not None:
             raise close_error
 

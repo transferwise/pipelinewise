@@ -1161,7 +1161,7 @@ class PipelineWise:
         start = None
         state = None
         retryable_disconnect = False
-        postgres_final_feedback = commands.uses_postgres_final_feedback(tap, target)
+        final_feedback = commands.final_feedback_env(tap, target) is not None
 
         def update_state_file(line: str) -> str:
             nonlocal start, state, retryable_disconnect
@@ -1170,9 +1170,9 @@ class PipelineWise:
 
             # Update state variable with latest state
             if utils.is_state_message(line):
-                # PostgreSQL can wait for this file while retaining its replication session.
+                # PostgreSQL and YugabyteDB taps can wait for this file while retaining their replication session.
                 # Coalescing its last ACK until process exit would deadlock that handshake.
-                if postgres_final_feedback or start is None or time() - start >= 2:
+                if final_feedback or start is None or time() - start >= 2:
                     _persist_singer_state(tap.state, line)
 
                     # Update start time to be the current time.
@@ -1241,7 +1241,7 @@ class PipelineWise:
                 sleep(retry_delay)
 
         # update the state file one last time to make sure it always has the last state message.
-        if state is not None and not postgres_final_feedback:
+        if state is not None and not final_feedback:
             _persist_singer_state(tap.state, state)
 
     def run_tap_partialsync(self, tap: TapParams, target: TargetParams, transform: TransformParams):

@@ -103,3 +103,7 @@ target flush at EOF before PipelineWise sends the final durable acknowledgement
 to PostgreSQL. The target state is persisted immediately so the source can
 finish without waiting for the pipeline to exit. See
 :ref:`postgres_final_feedback` for the scope, deadline and failure behaviour.
+
+Managed YugabyteDB runs into Snowflake or PostgreSQL do the same after they
+receive a change committed after the run's hybrid-time boundary. See
+:ref:`yugabyte_final_feedback`.

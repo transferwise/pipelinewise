@@ -1,3 +1,14 @@
+0.103.5 (2026-12-03)
+--------------------
+
+- Keep YugabyteDB replication slots from breaking with `The logs from index ... have been garbage collected`. Managed tap-yugabyte runs into Snowflake or PostgreSQL now confirm their checkpoint after the target loads it, instead of at the start of the next run. They then stay connected for 20 seconds, so YugabyteDB saves every tablet's checkpoint, including the master `sys.catalog` tablet. See [final acknowledgement](docs/connectors/taps/yugabyte.rst#final-acknowledgement-after-the-target-loads).
+- Add the optional tap-yugabyte setting `final_feedback_hold_seconds` (default `20`). Raise it above the cluster's `cdc_state_checkpoint_update_interval_ms` if that flag was changed. `0` closes straight after the confirmation and leaves per-tablet checkpoints unchanged.
+- Send this final acknowledgement only when a run receives a change committed after it started and has consumed a commit. Other runs, and new slots that still report `confirmed_flush_lsn` as `0/2`, keep acknowledging at the start of the next run.
+- Wait up to ten minutes for the final acknowledgement. A timeout or lost connection logs a warning and does not fail the run. The next run resumes from the saved target checkpoint.
+- Reduce `cdcsdk_flush_lag` to a few minutes after each run, because the slot now confirms each run's checkpoint before the run ends.
+- Recover a slot that already fails with garbage-collected logs by dropping it and running FastSync. A source with no tracked commits for longer than `cdc_wal_retention_time_secs` can still lose its slot. See [troubleshooting](docs/user_guide/troubleshooting.rst#yugabytedb-logs-have-been-garbage-collected).
+- No YAML or state migration is required.
+
 0.103.4 (2026-11-30)
 --------------------
 
