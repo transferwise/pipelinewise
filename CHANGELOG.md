@@ -7,6 +7,7 @@
 - Wait up to ten minutes for the final acknowledgement. A timeout or lost connection logs a warning and does not fail the run. The next run resumes from the saved target checkpoint.
 - Reduce `cdcsdk_flush_lag` to a few minutes after each run, because the slot now confirms each run's checkpoint before the run ends.
 - Recover a slot that already fails with garbage-collected logs by dropping it and running FastSync. A source with no tracked commits for longer than `cdc_wal_retention_time_secs` can still lose its slot. See [troubleshooting](docs/user_guide/troubleshooting.rst#yugabytedb-logs-have-been-garbage-collected).
+- Pin `cryptography` to `46.0.7` in PipelineWise and target-snowflake. `snowflake-connector-python` accepts any newer version, and `cryptography` `51.0.0` prints a DSA deprecation warning on stderr when the connector loads.
 - No YAML or state migration is required.
 
 0.103.4 (2026-11-30)
