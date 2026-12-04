@@ -1,7 +1,17 @@
+import contextlib
+import json
+import os
+import subprocess
+import tempfile
+import threading
 import time
 import unittest
+import unittest.mock
+
+import psycopg2
 
 import tap_yugabyte
+from tap_yugabyte.final_feedback import FinalFeedbackCoordinator
 from tap_yugabyte.sync_strategies import common as sync_common
 from tap_yugabyte.sync_strategies import logical_replication
 
@@ -390,3 +400,298 @@ class TestIntraTransactionBeforeImage(unittest.TestCase):
                         self.assertEqual(source, self._replay(records))
                         self.assertGreater(
                             state['bookmarks'][stream['tap_stream_id']]['lsn'], bootstrap_lsns[stream['tap_stream_id']])
+
+
+class TestFinalFeedbackConfirmsCurrentRun(unittest.TestCase):
+    """With managed final feedback, a run that reaches its HybridTime boundary confirms its own durable
+    checkpoint on the original session, instead of leaving it for the next run's first message."""
+
+    maxDiff = None
+    selected_table = 'lr_final_feedback_table'
+    ticker_table = 'lr_final_feedback_ticker'
+    tap_id = 'tap_final_feedback_test'
+
+    @classmethod
+    def setUpClass(cls):
+        for table in (cls.selected_table, cls.ticker_table):
+            ensure_test_table({
+                'name': table,
+                'columns': [
+                    {'name': 'id', 'type': 'integer', 'primary_key': True},
+                    {'name': 'val', 'type': 'character varying'},
+                ],
+            })
+        create_replication_slot(tap_id=cls.tap_id)
+
+    @classmethod
+    def tearDownClass(cls):
+        drop_replication_slot(tap_id=cls.tap_id)
+        drop_table(cls.selected_table)
+        drop_table(cls.ticker_table)
+
+    @contextlib.contextmanager
+    def _ticker(self):
+        """Commit to an unselected table so each run receives a message past its boundary."""
+        stop = threading.Event()
+
+        def tick():
+            # psycopg2 2.9 wraps `with connection` in a transaction even with autocommit, so commit per row instead.
+            conn = get_test_connection()
+            try:
+                with conn.cursor() as cur:
+                    tick_id = 0
+                    while not stop.wait(0.5):
+                        tick_id += 1
+                        insert_record(cur, self.ticker_table, {'id': tick_id, 'val': 'tick'},
+                                      retry_serialization_failures=True)
+            finally:
+                conn.close()
+
+        worker = threading.Thread(target=tick, daemon=True)
+        worker.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            worker.join(timeout=10)
+
+    @staticmethod
+    def _confirmed_flush_lsn(slot_name):
+        with get_test_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute('SELECT confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name = %s', (slot_name,))
+                return lsn_to_int(cur.fetchone()[0])
+
+    def test_final_target_ack_is_confirmed_before_a_new_replication_session(self):
+        conn_config = get_test_connection_config()
+        conn_config['tap_id'] = self.tap_id
+        slot_name = logical_replication.generate_replication_slot_name(conn_config['dbname'], self.tap_id)
+        stream = _discover_stream(conn_config, self.selected_table)
+        set_replication_method_for_stream(stream, 'LOG_BASED')
+        tap_stream_id = stream['tap_stream_id']
+        catalog = {'streams': [stream]}
+        offset = logical_replication.SLOT_FEEDBACK_LSN_OFFSET
+
+        state, _ = _capture_singer_messages(tap_yugabyte.do_sync, conn_config, catalog, 'LOG_BASED', {})
+        with tempfile.TemporaryDirectory() as directory, self._ticker():
+            state_file = os.path.join(directory, 'target-state.json')
+            with open(state_file, 'w', encoding='utf-8') as handle:
+                json.dump(state, handle)
+
+            # Until a new slot reports a confirmed hybrid-time position, YugabyteDB ignores feedback sent during
+            # the tap's sessions, so those runs keep the next-run acknowledgement instead of waiting for the deadline.
+            self.assertLess(self._confirmed_flush_lsn(slot_name), 1 << 32)
+            for run in range(5):
+                if self._confirmed_flush_lsn(slot_name) >= 1 << 32:
+                    break
+                skipped = FinalFeedbackCoordinator(state_file, timeout_seconds=30)
+                try:
+                    state, _ = _capture_singer_messages(
+                        tap_yugabyte.do_sync, conn_config, catalog, 'LOG_BASED', state, state_file,
+                        final_feedback=skipped)
+                    self.assertEqual([], skipped.sessions)
+                finally:
+                    skipped.close()
+                with open(state_file, 'w', encoding='utf-8') as handle:
+                    json.dump(state, handle)
+            self.assertGreaterEqual(self._confirmed_flush_lsn(slot_name), 1 << 32)
+            self.assertGreater(run, 0)
+
+            # Separate transactions (not one `with connection` block) so a later ticker commit, not the selected
+            # row, is the run's last consumed transaction.
+            conn = get_test_connection()
+            try:
+                with conn.cursor() as cur:
+                    insert_record(cur, self.selected_table, {'id': 1, 'val': 'final-feedback'})
+                    insert_record(cur, self.ticker_table, {'id': 0, 'val': 'tick'},
+                                  retry_serialization_failures=True)
+            finally:
+                conn.close()
+
+            coordinator = FinalFeedbackCoordinator(state_file, timeout_seconds=30)
+            try:
+                state, messages = _capture_singer_messages(
+                    tap_yugabyte.do_sync, conn_config, catalog, 'LOG_BASED', state, state_file,
+                    final_feedback=coordinator)
+                self.assertIn(1, [m['record']['id'] for m in messages if m['type'] == 'RECORD'])
+
+                self.assertEqual(1, len(coordinator.sessions))
+                original_connection = coordinator.sessions[0].connection
+                safe_lsn = coordinator.sessions[0].safe_lsn
+                self.assertEqual(0, original_connection.closed)
+                self.assertEqual(safe_lsn, state['bookmarks'][tap_stream_id]['lsn'])
+                # Before the target acknowledges, the slot still trails the new checkpoint.
+                self.assertLess(self._confirmed_flush_lsn(slot_name), safe_lsn - offset)
+
+                # Simulate the core's durable target ACK after the target finishes.
+                # Actual fd-1 EOF is exercised in a database-free subprocess test.
+                with open(state_file, 'w', encoding='utf-8') as handle:
+                    json.dump(state, handle)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                with unittest.mock.patch('tap_yugabyte.final_feedback.seal_singer_output'):
+                    coordinator.finish()
+
+                self.assertNotEqual(0, original_connection.closed)
+                self.assertGreaterEqual(self._confirmed_flush_lsn(slot_name), safe_lsn - offset)
+            finally:
+                coordinator.close()
+
+            # The next run starts at the confirmed position and replays at most the last acknowledged transaction,
+            # which is a ticker commit, so the selected row is not sent again.
+            with unittest.mock.patch.object(logical_replication, '_slot_lsn',
+                                            wraps=logical_replication._slot_lsn) as slot_lsn:
+                state, messages = _capture_singer_messages(
+                    tap_yugabyte.do_sync, conn_config, catalog, 'LOG_BASED', state, state_file)
+            self.assertEqual(safe_lsn, slot_lsn.call_args_list[0].args[0])
+            self.assertNotIn(1, [m['record']['id'] for m in messages if m['type'] == 'RECORD'])
+
+
+SYS_CATALOG_TABLET_ID = '00000000000000000000000000000000'
+
+
+class TestFinalFeedbackAdvancesTabletCheckpoints(unittest.TestCase):
+    """YugabyteDB saves a slot's per-tablet checkpoints only from a session that acknowledged its own changes and
+    stayed open past the tablet's save interval. Without that, the master sys.catalog checkpoint stays at slot
+    creation until its WAL is garbage collected and the slot breaks."""
+
+    selected_table = 'lr_checkpoint_table'
+    ticker_table = 'lr_checkpoint_ticker'
+    churn_database = 'lr_checkpoint_catalog_churn'
+    tap_id = 'tap_checkpoint_test'
+
+    @classmethod
+    def setUpClass(cls):
+        for table in (cls.selected_table, cls.ticker_table):
+            ensure_test_table({
+                'name': table,
+                'columns': [
+                    {'name': 'id', 'type': 'integer', 'primary_key': True},
+                    {'name': 'val', 'type': 'character varying'},
+                ],
+            })
+        cls._execute_autocommit(f'DROP DATABASE IF EXISTS {cls.churn_database}')
+        cls._execute_autocommit(f'CREATE DATABASE {cls.churn_database}')
+        create_replication_slot(tap_id=cls.tap_id)
+
+    @classmethod
+    def tearDownClass(cls):
+        drop_replication_slot(tap_id=cls.tap_id)
+        drop_table(cls.selected_table)
+        drop_table(cls.ticker_table)
+        cls._execute_autocommit(f'DROP DATABASE IF EXISTS {cls.churn_database}')
+
+    @staticmethod
+    def _execute_autocommit(sql, dbname=None):
+        config = get_test_connection_config()
+        conn = psycopg2.connect(host=config['host'], port=config['port'], user=config['user'],
+                                password=config['password'], dbname=dbname or config['dbname'])
+        conn.autocommit = True
+        try:
+            with conn.cursor() as cur:
+                execute_retrying_serialization_failures(cur, sql)
+        finally:
+            conn.close()
+
+    def _churn_catalog(self, tables=20):
+        """Write sys.catalog entries from another database, as unrelated DDL does on a shared cluster."""
+        for table_id in range(tables):
+            self._execute_autocommit(f'CREATE TABLE churn_{table_id} (id int PRIMARY KEY)', self.churn_database)
+            self._execute_autocommit(f'DROP TABLE churn_{table_id}', self.churn_database)
+
+    @staticmethod
+    def _stream_id(slot_name):
+        conn = get_test_connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute('SELECT yb_stream_id FROM pg_replication_slots WHERE slot_name = %s', (slot_name,))
+                return cur.fetchone()[0]
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _tablet_checkpoints(stream_id):
+        """Return {tablet_id: checkpoint op index} for the stream, read through YCQL inside the test container."""
+        container = os.environ.get('TAP_YUGABYTE_CONTAINER', 'yugabyte')
+        command = ['docker', 'exec', container, 'bash', '-c',
+                   'bin/ycqlsh "$(hostname -i)" -e "SELECT tablet_id, stream_id, checkpoint FROM system.cdc_state"']
+        # YCQL starts after YSQL, so a freshly started container may not answer yet.
+        for _ in range(20):
+            result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+            if result.returncode == 0:
+                break
+            time.sleep(3)
+        else:
+            raise AssertionError(f'Unable to read system.cdc_state through YCQL: {result.stderr[-500:]}')
+        output = result.stdout
+        checkpoints = {}
+        for line in output.splitlines():
+            columns = [column.strip() for column in line.split('|')]
+            if len(columns) != 3 or columns[1] != stream_id or not columns[0].isalnum():
+                continue
+            checkpoints[columns[0]] = int(columns[2].split('.')[1])
+        return checkpoints
+
+    def _run_with_final_feedback(self, conn_config, catalog, state, state_file, hold_seconds):
+        """One managed run: stream to the boundary, let the 'target' store state, then finish final feedback."""
+        conn = get_test_connection()
+        try:
+            with conn.cursor() as cur:
+                insert_record(cur, self.selected_table, {'id': int(time.time() * 1000) % 2_000_000_000,
+                                                         'val': 'checkpoint'}, retry_serialization_failures=True)
+        finally:
+            conn.close()
+        coordinator = FinalFeedbackCoordinator(state_file, timeout_seconds=60, hold_seconds=hold_seconds)
+        try:
+            state, _ = _capture_singer_messages(
+                tap_yugabyte.do_sync, conn_config, catalog, 'LOG_BASED', state, state_file, final_feedback=coordinator)
+            self.assertEqual(1, len(coordinator.sessions), 'the run must hand its session to final feedback')
+            with open(state_file, 'w', encoding='utf-8') as handle:
+                json.dump(state, handle)
+            with unittest.mock.patch('tap_yugabyte.final_feedback.seal_singer_output'):
+                coordinator.finish()
+        finally:
+            coordinator.close()
+        return state
+
+    def test_held_final_feedback_advances_sys_catalog_checkpoint_and_no_hold_does_not(self):
+        conn_config = get_test_connection_config()
+        conn_config['tap_id'] = self.tap_id
+        slot_name = logical_replication.generate_replication_slot_name(conn_config['dbname'], self.tap_id)
+        stream = _discover_stream(conn_config, self.selected_table)
+        set_replication_method_for_stream(stream, 'LOG_BASED')
+        catalog = {'streams': [stream]}
+        stream_id = self._stream_id(slot_name)
+
+        state, _ = _capture_singer_messages(tap_yugabyte.do_sync, conn_config, catalog, 'LOG_BASED', {})
+        with tempfile.TemporaryDirectory() as directory, \
+                TestFinalFeedbackConfirmsCurrentRun._ticker(self):
+            state_file = os.path.join(directory, 'target-state.json')
+            # A new slot ignores feedback until it confirms a position; plain runs get it there.
+            for _ in range(5):
+                if TestFinalFeedbackConfirmsCurrentRun._confirmed_flush_lsn(slot_name) >= 1 << 32:
+                    break
+                state, _ = _capture_singer_messages(
+                    tap_yugabyte.do_sync, conn_config, catalog, 'LOG_BASED', state, state_file)
+            self.assertGreaterEqual(TestFinalFeedbackConfirmsCurrentRun._confirmed_flush_lsn(slot_name), 1 << 32)
+            initial = self._tablet_checkpoints(stream_id)
+            self.assertIn(SYS_CATALOG_TABLET_ID, initial, 'an implicit slot must poll sys.catalog')
+
+            # Negative control: acknowledging and disconnecting at once never saves the catalog checkpoint, which
+            # proves the assertion below detects the bug rather than passing by accident.
+            self._churn_catalog()
+            state = self._run_with_final_feedback(conn_config, catalog, state, state_file, hold_seconds=0)
+            unheld = self._tablet_checkpoints(stream_id)
+            self.assertEqual(initial[SYS_CATALOG_TABLET_ID], unheld[SYS_CATALOG_TABLET_ID],
+                             f'checkpoints without hold: initial={initial}, after={unheld}')
+
+            self._churn_catalog()
+            self._run_with_final_feedback(conn_config, catalog, state, state_file, hold_seconds=20)
+            held = self._tablet_checkpoints(stream_id)
+            self.assertGreater(held[SYS_CATALOG_TABLET_ID], unheld[SYS_CATALOG_TABLET_ID],
+                               f'checkpoints with hold: before={unheld}, after={held}')
+            user_tablets = [tablet for tablet in held if tablet != SYS_CATALOG_TABLET_ID]
+            self.assertTrue(user_tablets)
+            # A busy user tablet may save its newer checkpoint only in a later run, so require only no regression.
+            self.assertTrue(all(held[tablet] >= unheld[tablet] for tablet in user_tablets),
+                            f'user tablet checkpoints: before={unheld}, after={held}')

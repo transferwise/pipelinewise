@@ -90,6 +90,12 @@ plaintext-upload and encryption-exclusion recipe is in
   exact decimal or nonfinite float, and a schema containing `number` may describe
   polymorphic JSON. Use explicit schema semantics to scope conversions and
   transformations; preserve behavior for other allowed types and connector routes.
+- tap-postgres (Snowflake) and tap-yugabyte (Snowflake and PostgreSQL)
+  confirm a managed run's final checkpoint on the retained replication session
+  after the target's final flush. tap-yugabyte then holds the session so
+  YugabyteDB saves per-tablet checkpoints. Keep both coordinators and the core
+  route aligned; see the
+  [YugabyteDB design record](tap-yugabyte/FINAL_FEEDBACK.md).
 - MySQL binlog checkpoints must retain transaction/table-map boundaries and
   each stream's acknowledged history. Preserve complete GTID sets and replay
   fences; only new complete-history captures may set `gtid_complete: true`.

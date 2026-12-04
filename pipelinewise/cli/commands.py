@@ -22,6 +22,17 @@ MIN_STREAM_BUFFER_SIZE = 10
 MAX_STREAM_BUFFER_SIZE = 2500
 SHUTDOWN_OUTPUT_DRAIN_SECONDS = 5
 POSTGRES_FINAL_FEEDBACK_ENV = 'PIPELINEWISE_POSTGRES_FINAL_FEEDBACK'
+YUGABYTE_FINAL_FEEDBACK_ENV = 'PIPELINEWISE_YUGABYTE_FINAL_FEEDBACK'
+FINAL_FEEDBACK_ENVS = {
+    'tap-postgres': POSTGRES_FINAL_FEEDBACK_ENV,
+    'tap-yugabyte': YUGABYTE_FINAL_FEEDBACK_ENV,
+}
+# Targets that emit STATE only after their final flush. target-postgres serves the fast local and CI YugabyteDB
+# route; tap-postgres keeps its proven Snowflake-only scope.
+FINAL_FEEDBACK_TARGETS = {
+    'tap-postgres': frozenset({'target-snowflake'}),
+    'tap-yugabyte': frozenset({'target-snowflake', 'target-postgres'}),
+}
 
 PARAMS_VALIDATION_RETRY_PERIOD_SEC = 2
 PARAMS_VALIDATION_RETRY_TIMES = 3
@@ -299,14 +310,22 @@ def build_stream_buffer_command(
     return buffer_command
 
 
-def uses_postgres_final_feedback(tap: TapParams, target: TargetParams) -> bool:
-    """Return whether the managed route supports feedback after the target's final flush."""
-    return (
-        tap.type == 'tap-postgres'
-        and target.type == 'target-snowflake'
+def final_feedback_env(tap: TapParams, target: TargetParams) -> str | None:
+    """Return the tap's opt-in variable when the managed route supports feedback after the target's final flush."""
+    env_name = FINAL_FEEDBACK_ENVS.get(tap.type)
+    if (
+        env_name is not None
+        and target.type in FINAL_FEEDBACK_TARGETS[tap.type]
         and tap.state is not None
         and os.path.isfile(tap.state)
-    )
+    ):
+        return env_name
+    return None
+
+
+def uses_postgres_final_feedback(tap: TapParams, target: TargetParams) -> bool:
+    """Return whether the managed PostgreSQL route supports feedback after the target's final flush."""
+    return final_feedback_env(tap, target) == POSTGRES_FINAL_FEEDBACK_ENV
 
 
 def build_singer_command(
@@ -337,9 +356,10 @@ def build_singer_command(
         string of command line executable
     """
     tap_command = build_tap_command(tap, profiling_mode, profiling_dir)
-    if uses_postgres_final_feedback(tap, target):
+    feedback_env = final_feedback_env(tap, target)
+    if feedback_env is not None:
         # Scope the coordinator contract to the tap, including its profiling wrapper.
-        tap_command = f'{POSTGRES_FINAL_FEEDBACK_ENV}=1 {tap_command}'
+        tap_command = f'{feedback_env}=1 {tap_command}'
 
     LOGGER.debug('Tap command: %s', tap_command)
 

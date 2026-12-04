@@ -11,6 +11,7 @@ import tap_yugabyte.db as post_db
 import tap_yugabyte.sync_strategies.common as sync_common
 
 from tap_yugabyte import keyset
+from tap_yugabyte.final_feedback import FinalFeedbackCoordinator, FinalFeedbackError, parse_hold_seconds
 
 from tap_yugabyte.sync_strategies import logical_replication
 from tap_yugabyte.sync_strategies import full_table
@@ -276,7 +277,8 @@ def sync_traditional_stream(conn_config, stream, state, sync_method, end_lsn):
     return state
 
 
-def sync_logical_streams(conn_config, logical_streams, state, end_lsn, state_file):
+def sync_logical_streams(conn_config, logical_streams, state, end_lsn, state_file,
+                         final_feedback: FinalFeedbackCoordinator | None = None):
     """
     Sync streams that use LOG_BASED method
     """
@@ -300,18 +302,21 @@ def sync_logical_streams(conn_config, logical_streams, state, end_lsn, state_fil
                 new_state['bookmarks'][stream] = bookmark
         state = new_state
 
+        feedback_options = {'final_feedback': final_feedback} if final_feedback is not None else {}
         state = logical_replication.sync_tables(
             conn_config,
             logical_streams,
             state,
             end_lsn,
             state_file,
+            **feedback_options,
         )
 
     return state
 
 
-def do_sync(conn_config, catalog, default_replication_method, state, state_file=None):
+def do_sync(conn_config, catalog, default_replication_method, state, state_file=None,
+            final_feedback: FinalFeedbackCoordinator | None = None):
     """
     Orchestrates sync of all streams
     """
@@ -359,12 +364,14 @@ def do_sync(conn_config, catalog, default_replication_method, state, state_file=
     if logical_streams:
         # Bootstrap scans can take hours; a fresh boundary lets this run drain the changes made meanwhile.
         logical_end_lsn = logical_replication.fetch_current_lsn(conn_config)
+        feedback_options = {'final_feedback': final_feedback} if final_feedback is not None else {}
         state = sync_logical_streams(
             conn_config,
             logical_streams,
             state,
             logical_end_lsn,
             state_file,
+            **feedback_options,
         )
     return state
 
@@ -456,6 +463,7 @@ def main_impl():
         'max_run_seconds': args.config.get('max_run_seconds', 43200),
         'break_at_end_lsn': args.config.get('break_at_end_lsn', True),
         'logical_poll_total_seconds': float(args.config.get('logical_poll_total_seconds', 300)),
+        'final_feedback_hold_seconds': parse_hold_seconds(args.config.get('final_feedback_hold_seconds')),
         'limit': int(limit) if limit else None
     }
     if args.config.get('keyset_buckets') is not None:
@@ -474,8 +482,22 @@ def main_impl():
     elif args.properties or args.catalog:
         state = args.state
         state_file = args.state_file
-        do_sync(conn_config, args.catalog.to_dict() if args.catalog else args.properties,
-                args.config.get('default_replication_method'), state, state_file)
+        final_feedback = FinalFeedbackCoordinator.from_environment(
+            state_file, hold_seconds=conn_config['final_feedback_hold_seconds'])
+        feedback_options = {'final_feedback': final_feedback} if final_feedback is not None else {}
+        try:
+            do_sync(conn_config, args.catalog.to_dict() if args.catalog else args.properties,
+                    args.config.get('default_replication_method'), state, state_file, **feedback_options)
+            if final_feedback is not None:
+                try:
+                    final_feedback.finish()
+                except FinalFeedbackError as exc:
+                    # Durable target state is unchanged, so an unconfirmed acknowledgement only repeats the
+                    # previous lifecycle. A failed target still fails the pipeline through its own exit status.
+                    LOGGER.warning('%s. The next run resumes from the durable target state.', exc)
+        finally:
+            if final_feedback is not None:
+                final_feedback.close()
     else:
         LOGGER.info("No properties were selected")
 

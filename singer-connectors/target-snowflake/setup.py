@@ -25,6 +25,8 @@ setup(name="pipelinewise-target-snowflake",
       install_requires=[
           'pipelinewise-singer-python==3.0.2+pipelinewise.0.96.1',
           'snowflake-connector-python==4.7.3',
+          # The connector allows any newer cryptography; 51.0.0 prints a DSA deprecation warning on stderr.
+          'cryptography==46.0.7',
           'inflection==0.5.1',
           'joblib==1.5.3',
           'boto3==1.43.94',

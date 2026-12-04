@@ -1716,3 +1716,112 @@ class TestLogicalReplicationIdleStop(unittest.TestCase):
         self.assertEqual(1, len(breaks))
         self.assertIn('reached max_run_seconds', breaks[0])
         self.assertGreaterEqual(elapsed, timedelta(seconds=3600))
+
+
+class TestFinalFeedbackHandoff(unittest.TestCase):
+    """Only a run that reached its boundary after consuming a commit keeps its session for final feedback."""
+
+    START = datetime(2026, 12, 3, tzinfo=timezone.utc)
+    _state = staticmethod(TestLogicalReplicationFeedback._state)
+    _consume_message = staticmethod(TestLogicalReplicationFeedback._consume_message)
+    _message = TestLogicalReplicationFeedback._message
+
+    def setUp(self):
+        self.WalMessage = namedtuple('WalMessage', ['payload', 'data_start'])
+        self.conn_info = {'host': 'foo', 'dbname': 'foo_db', 'user': 'foo_user', 'password': 'foo_pass',
+                          'port': 12345, 'tap_id': 'tap_id_value', 'break_at_end_lsn': True,
+                          'max_run_seconds': 43200, 'logical_poll_total_seconds': 300}
+        self.logical_streams = [TestLogicalReplicationFeedback._stream('foo-bar', 'foo_table')]
+
+    def _run(self, messages, slot_confirmed=True, coordinator=True, read_error=None):
+        """Run sync_tables with a fake clock; reads past the end of messages find an idle source."""
+        state = self._state({'foo-bar': 100})
+        pending = iter(messages)
+        final_feedback = Mock() if coordinator else None
+        options = {'final_feedback': final_feedback} if coordinator else {}
+
+        with patch('tap_yugabyte.sync_strategies.logical_replication.datetime.datetime') as clock, \
+                patch('tap_yugabyte.sync_strategies.logical_replication.select'), \
+                patch('tap_yugabyte.sync_strategies.logical_replication.sync_common.send_schema_message'), \
+                patch('tap_yugabyte.sync_strategies.logical_replication.singer.write_message'), \
+                patch('tap_yugabyte.sync_strategies.logical_replication.consume_message',
+                      side_effect=self._consume_message), \
+                patch('tap_yugabyte.sync_strategies.logical_replication.locate_replication_slot',
+                      return_value='replication_slot'), \
+                patch('tap_yugabyte.sync_strategies.logical_replication._slot_has_confirmed_position',
+                      return_value=slot_confirmed), \
+                patch('builtins.open', mock_open(read_data=json.dumps(state))), \
+                patch('psycopg2.connect') as mocked_connect:
+            clock.now.return_value = self.START
+
+            def read_message():
+                clock.now.return_value += timedelta(seconds=60)
+                message = next(pending, None)
+                if message is None and read_error is not None:
+                    raise read_error
+                return message
+
+            conn = mocked_connect.return_value
+            cursor = conn.cursor.return_value
+            cursor.read_message.side_effect = read_message
+            error = None
+            try:
+                logical_replication.sync_tables(self.conn_info, self.logical_streams, state, 1000, 'state.json',
+                                                **options)
+            except Exception as exc:  # The harness reports intentional failures to the test.
+                error = exc
+        return final_feedback, conn, cursor, error
+
+    def _transaction_then_boundary(self):
+        return [self._message('B', 200), self._message('I', 200), self._message('C', 201),
+                self._message('B', 1001)]
+
+    def test_boundary_stop_with_commit_retains_open_session_at_last_commit(self):
+        final_feedback, conn, cursor, error = self._run(self._transaction_then_boundary())
+
+        self.assertIsNone(error)
+        final_feedback.retain.assert_called_once_with(conn, cursor, self.conn_info, self.logical_streams, 201,
+                                                      'replication_slot')
+        conn.close.assert_not_called()
+        cursor.close.assert_not_called()
+
+    def test_boundary_stop_without_commit_closes_without_handoff(self):
+        final_feedback, conn, cursor, error = self._run([self._message('B', 1001)])
+
+        self.assertIsNone(error)
+        final_feedback.retain.assert_not_called()
+        conn.close.assert_called_once_with()
+        cursor.close.assert_called_once_with()
+
+    def test_idle_stop_closes_without_handoff(self):
+        """No message past the boundary proves nothing earlier is still to come, so nothing is acknowledged."""
+        messages = [self._message('B', 200), self._message('I', 200), self._message('C', 201)]
+
+        final_feedback, conn, _, error = self._run(messages)
+
+        self.assertIsNone(error)
+        final_feedback.retain.assert_not_called()
+        conn.close.assert_called_once_with()
+
+    def test_replication_error_closes_without_handoff(self):
+        messages = [self._message('B', 200), self._message('I', 200), self._message('C', 201)]
+
+        final_feedback, conn, _, error = self._run(messages, read_error=psycopg2.OperationalError('lost'))
+
+        self.assertIsNotNone(error)
+        final_feedback.retain.assert_not_called()
+        conn.close.assert_called_once_with()
+
+    def test_unconfirmed_new_slot_keeps_next_run_acknowledgement(self):
+        final_feedback, conn, _, error = self._run(self._transaction_then_boundary(), slot_confirmed=False)
+
+        self.assertIsNone(error)
+        final_feedback.retain.assert_not_called()
+        conn.close.assert_called_once_with()
+
+    def test_without_coordinator_closes_as_before(self):
+        _, conn, cursor, error = self._run(self._transaction_then_boundary(), coordinator=False)
+
+        self.assertIsNone(error)
+        conn.close.assert_called_once_with()
+        cursor.close.assert_called_once_with()

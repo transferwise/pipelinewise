@@ -7,7 +7,7 @@ with open('README.md') as f:
 
 setup(name='pipelinewise',
       python_requires='==3.12.*',
-      version='0.103.4',
+      version='0.103.5',
       description='PipelineWise',
       long_description=LONG_DESCRIPTION,
       long_description_content_type='text/markdown',
@@ -31,6 +31,8 @@ setup(name='pipelinewise',
           'croniter==6.2.4',
           'SQLAlchemy==2.0.51',     # Alembic's engine; pinned rather than implicit
           'snowflake-connector-python==4.7.3',
+          # The connector allows any newer cryptography; 51.0.0 prints a DSA deprecation warning on stderr.
+          'cryptography==46.0.7',
           'pipelinewise-singer-python==3.0.2+pipelinewise.0.96.1',
           'python-pidfile==3.0.0',
           'pymongo>=4.7,<4.18',

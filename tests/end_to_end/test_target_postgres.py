@@ -15,6 +15,7 @@ from .helpers import tasks
 from .helpers import assertions
 from .helpers.env import CONFIG_DIR, E2EEnv
 from .helpers.legacy_transformations import assert_apostrophe_conditions
+from .helpers.yugabyte_recovery import assert_final_feedback_holds
 
 DIR = os.path.dirname(__file__)
 TAP_MARIADB_ID = 'mariadb_to_pg'
@@ -436,6 +437,15 @@ class TestTargetPostgres:
             'WHERE cvarchar = \'updated row\';'
         )
         assert result == [('inserted row', True)]
+
+    @pytest.mark.dependency(depends=['import_config'])
+    def test_yugabyte_to_pg_final_feedback_confirms_each_run(self):
+        """A run that reaches its boundary confirms its own checkpoint, then holds the session so YugabyteDB
+        saves per-tablet checkpoints."""
+        assertions.assert_run_tap_success(TAP_YUGABYTE_ID, TARGET_ID, ['fastsync', 'singer'])
+        assert_final_feedback_holds(
+            self.e2e, TARGET_ID, TAP_YUGABYTE_ID,
+            'INSERT INTO logical1.logical1_table1 (cvarchar) VALUES (\'final feedback ticker\')')
 
     @pytest.mark.dependency(depends=['import_config'])
     def test_replicate_s3_to_pg(self):

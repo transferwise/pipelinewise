@@ -1,17 +1,24 @@
 """YugabyteDB slot and change-shape helpers shared by the LOG_BASED recovery E2E tests."""
 
+import json
 import re
+import threading
 
 from dataclasses import dataclass
+from pathlib import Path
 
 # fastsync.commons.utils imports the CLI, which imports tap_yugabyte; loading it first avoids that import cycle.
 from pipelinewise.fastsync.commons import utils as _fastsync_utils  # noqa: F401
 from pipelinewise.fastsync.commons.tap_yugabyte import FastSyncTapYugabyte
 
+from . import assertions, tasks
+
 
 # Matches tap-yugabyte's SLOT_FEEDBACK_LSN_OFFSET: the slot is acknowledged two below the target's COMMIT LSN.
 SLOT_FEEDBACK_LSN_OFFSET = 2
 LATEST_COMMITTED_LSN = re.compile(r'Latest committed wal message received was (\d+)')
+HELD_SESSION = 'Held replication session'
+FINAL_FEEDBACK_ATTEMPTS = 5
 
 
 def slot_config(e2e, tap_id):
@@ -145,3 +152,50 @@ def assert_export_predates(exported_keys, changes):
     """A slot-pinned export holds every changed row's old key and none of the new keys."""
     assert set(changes.old_keys) <= exported_keys
     assert not exported_keys & set(changes.new_keys)
+
+
+def assert_final_feedback_holds(e2e, target_id, tap_id, writer_sql):
+    """Run the tap until a run confirms its own checkpoint and holds its session, then check the slot.
+
+    The shared E2E taps disable the boundary stop, the only ending that hands off the session. This switches the
+    imported tap to the production default for these runs and restores it afterwards. A background writer commits
+    `writer_sql` every second, so every run sees a change past its boundary. A slot that FastSync just created
+    ignores feedback until it confirms a position, so the first runs leave their acknowledgement to the next run.
+    """
+    tap_dir = Path.home() / '.pipelinewise' / target_id / tap_id
+    tap_config_file = tap_dir / 'config.json'
+    shared_tap_config = tap_config_file.read_text(encoding='utf-8')
+    tap_config = json.loads(shared_tap_config)
+    tap_config.update({'break_at_end_lsn': True, 'max_run_seconds': 120, 'logical_poll_total_seconds': 30})
+    tap_config_file.write_text(json.dumps(tap_config), encoding='utf-8')
+
+    stop = threading.Event()
+
+    def write_changes():
+        while not stop.wait(1):
+            e2e.run_query_tap_yugabyte(writer_sql)
+
+    writer = threading.Thread(target=write_changes, daemon=True)
+    writer.start()
+    held = False
+    try:
+        for _ in range(FINAL_FEEDBACK_ATTEMPTS):
+            return_code, stdout, stderr = tasks.run_command(f'pipelinewise run_tap --tap {tap_id} --target {target_id}')
+            assertions.assert_command_success(return_code, stdout, stderr)
+            log_file = Path(f"{tasks.find_run_tap_log_file(stdout, 'singer')}.success")
+            if HELD_SESSION in log_file.read_text(encoding='utf-8'):
+                held = True
+                break
+    finally:
+        stop.set()
+        writer.join(timeout=10)
+        tap_config_file.write_text(shared_tap_config, encoding='utf-8')
+    assert held, f'no run held its session after the final acknowledgement in {FINAL_FEEDBACK_ATTEMPTS} runs'
+
+    bookmarks = json.loads((tap_dir / 'state.json').read_text(encoding='utf-8'))['bookmarks']
+    # The tap acknowledges the oldest LOG_BASED bookmark; all of them share the run's last commit.
+    bookmark = min(entry['lsn'] for entry in bookmarks.values() if 'lsn' in entry)
+    slot = slot_status(e2e, slot_name(e2e, tap_id))
+    assert slot is not None
+    # The slot confirms two below the saved bookmark, which replays only the last acknowledged transaction.
+    assert slot['confirmed_flush_lsn'] == bookmark - SLOT_FEEDBACK_LSN_OFFSET
