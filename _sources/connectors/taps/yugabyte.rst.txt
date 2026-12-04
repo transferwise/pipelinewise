@@ -167,6 +167,12 @@ Configuration
      - ``300``
      - Stops a logical replication run after this many seconds without a
        WAL message. ``0`` disables the idle stop.
+   * - ``final_feedback_hold_seconds``
+     - No
+     - ``20``
+     - Keeps the replication connection open this long after a managed run's
+       final acknowledgement, so YugabyteDB saves every tablet's checkpoint.
+       See :ref:`yugabyte_final_feedback`. ``0`` closes at once.
    * - ``break_at_end_lsn``
      - No
      - ``true``
@@ -578,6 +584,117 @@ WAL messages. With ``0``, an idle run lasts until ``max_run_seconds``.
 
 On an idle source the slot does not move. The next run that receives a WAL
 message first acknowledges the committed bookmark from its input state.
+
+.. _yugabyte_final_feedback:
+
+Final acknowledgement after the target loads
+''''''''''''''''''''''''''''''''''''''''''''
+
+This applies to managed YugabyteDB runs into Snowflake or PostgreSQL that have
+an existing state file.
+
+**Why it matters.** For every tablet a replication slot reads, YugabyteDB saves
+a checkpoint in its internal ``system.cdc_state`` table. That includes the
+master ``sys.catalog`` tablet, which slots read by default. Each tablet keeps
+its WAL only from that checkpoint onwards. YugabyteDB saves a tablet's
+checkpoint only when all three of these happen:
+
+#. The tap acknowledges, on its open replication connection, a change it
+   received on that same connection.
+#. The connection then makes another read from that tablet.
+#. At least ``cdc_state_checkpoint_update_interval_ms`` (15 seconds by
+   default) has passed since that tablet last saved its checkpoint.
+
+Acknowledging at the start of the next run, on a new connection, never meets
+these conditions for tablets that rarely change, such as ``sys.catalog``. Their
+checkpoints then stay where they were when the slot was created. Once that WAL
+is older than ``cdc_wal_retention_time_secs``, YugabyteDB deletes it, and the
+slot fails permanently with ``The logs from index ... have been garbage
+collected``. See :ref:`troubleshooting_yugabyte_wal_garbage_collected`.
+
+**What the tap does.** When a run reaches its boundary, the tap keeps the
+replication connection open. A run reaches its boundary when it receives a
+change committed after the run started, and it consumed at least one commit.
+Then:
+
+#. The tap closes its data output, so downstream transformations, buffers and
+   the target finish their final load.
+#. PipelineWise saves the target's confirmed state immediately.
+#. The tap sends feedback two below that checkpoint on the open connection. It
+   then checks ``pg_replication_slots`` until the slot reports it.
+#. The tap keeps the connection open for ``final_feedback_hold_seconds``
+   (default 20). It sends only status replies and reads no more changes.
+   During this time YugabyteDB reads each tablet again and saves its new
+   checkpoint. The tap then logs ``Held replication session for 20 s after the
+   final acknowledgement`` and closes.
+
+The feedback point is the same as at the start of the next run. It still
+replays the last acknowledged transaction once.
+
+Set ``final_feedback_hold_seconds`` above the cluster's
+``cdc_state_checkpoint_update_interval_ms`` if you have changed that flag. A
+value of ``0`` closes as soon as the slot reports the acknowledgement. That
+moves the slot's confirmed position but leaves per-tablet checkpoints where
+they were.
+
+**Runs that skip it.** These runs close their connection as before, and their
+checkpoint is acknowledged at the start of the next run:
+
+* runs that stop after ``logical_poll_total_seconds`` without a message;
+* runs that reach ``max_run_seconds``;
+* runs that consume no commit;
+* runs that fail.
+
+With no message past the boundary, the tap cannot prove that every earlier
+change has arrived, so it does not acknowledge anything newer.
+
+**Quiet sources.** If a source has no new commits in its tracked tables for
+longer than ``cdc_wal_retention_time_secs``, its checkpoints do not move. The
+slot can then expire or fail, and the pipeline needs a resync. This is the
+accepted trade-off for never acknowledging changes that might not have arrived
+yet.
+
+**New slots.** A new slot reports ``confirmed_flush_lsn`` as ``0/2`` until it
+confirms a hybrid-time position. YugabyteDB ignores feedback sent during the
+tap's sessions until then. Runs on such a slot skip the final acknowledgement
+and log that they leave it to the next run. After a FastSync creates or
+recreates a slot, expect this for the first few runs.
+
+**Failures.** Final acknowledgement has a ten-minute deadline. After a timeout,
+failed target, unreadable state, or lost YugabyteDB connection, the tap logs a
+warning and closes without final feedback. This alone does not fail the run; a
+failed target still fails it. The next run resumes from the durable target
+checkpoint. A lost connection during the hold also logs a warning. The
+acknowledgement is already confirmed, and the next run advances the
+checkpoints.
+
+**Lag.** Lag is lowest right after each run. Between runs no session is open,
+so ``cdcsdk_flush_lag`` grows until the next scheduled run.
+
+**Checking a slot's checkpoints.** Compare values across runs; they must rise
+after every run that consumed a commit:
+
+* With YCQL enabled, query ``SELECT tablet_id, checkpoint FROM
+  system.cdc_state`` with ``ycqlsh`` and filter on the slot's
+  ``yb_stream_id`` from ``pg_replication_slots``.
+* Without YCQL, search the yb-master log for ``CDC Retention Barriers`` on
+  tablet ``00000000000000000000000000000000``. YugabyteDB prints it at most
+  about every five minutes while a slot is read.
+
+**Slots that do not read sys.catalog.** On YugabyteDB 2026.1 the master decides
+whether a new slot reads ``sys.catalog``, from the flags
+``ysql_yb_enable_implicit_dynamic_tables_logical_replication`` and
+``cdc_enable_dynamic_schema_changes``. PipelineWise cannot choose it per slot.
+Setting the first flag to ``false`` on the masters and tservers stops new
+slots from reading ``sys.catalog``. The trade-offs:
+
+* The flag needs a rolling restart.
+* It affects only slots created afterwards.
+* The slot notices tables added to a publication only on its periodic refresh
+  (``cdcsdk_publication_list_refresh_interval_secs``, 900 seconds by default).
+
+This is a cluster-wide decision for the database operators. It does not replace
+the final acknowledgement, because quiet user tables still need it.
 
 After an unexpected termination, restart the same tap without advancing
 state. Unacknowledged changes remain replayable while the slot exists.

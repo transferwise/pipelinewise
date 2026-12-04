@@ -293,6 +293,8 @@
 <li class="toctree-l4"><a class="reference internal" href="../../user_guide/troubleshooting.html#pgres-copy-both-and-no-message-from-the-libpq">PGRES_COPY_BOTH and no message from the libpq</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../user_guide/troubleshooting.html#logical-streaming-requires-a-stream-abort-cb-callback">logical streaming requires a stream_abort_cb callback</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../user_guide/troubleshooting.html#final-wal-acknowledgement-waits-or-times-out">Final WAL acknowledgement waits or times out</a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../user_guide/troubleshooting.html#yugabytedb-final-acknowledgement-is-skipped-or-times-out">YugabyteDB final acknowledgement is skipped or times out</a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../user_guide/troubleshooting.html#yugabytedb-logs-have-been-garbage-collected">YugabyteDB logs have been garbage collected</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../user_guide/troubleshooting.html#log-based-replication-is-slow-or-falling-behind">LOG_BASED replication is slow or falling behind</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../user_guide/troubleshooting.html#canceling-statement-due-to-conflict-with-recovery">Canceling statement due to conflict with recovery</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../user_guide/troubleshooting.html#connection-already-closed">Connection already closed</a></li>
@@ -562,18 +564,25 @@ automatic initial loads, and standalone PartialSync keep the slot. See
 <td><p>Stops a logical replication run after this many seconds without a
 WAL message. <code class="docutils literal notranslate"><span class="pre">0</span></code> disables the idle stop.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">break_at_end_lsn</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">final_feedback_hold_seconds</span></code></p></td>
+<td><p>No</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">20</span></code></p></td>
+<td><p>Keeps the replication connection open this long after a managed run’s
+final acknowledgement, so YugabyteDB saves every tablet’s checkpoint.
+See <a class="reference internal" href="#yugabyte-final-feedback"><span class="std std-ref">Final acknowledgement after the target loads</span></a>. <code class="docutils literal notranslate"><span class="pre">0</span></code> closes at once.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">break_at_end_lsn</span></code></p></td>
 <td><p>No</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
 <td><p>Stops at the first WAL message past the HybridTime boundary captured
 before streaming.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">ssl</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">ssl</span></code></p></td>
 <td><p>No</p></td>
 <td><p>Connector default</p></td>
 <td><p>Uses YSQL <code class="docutils literal notranslate"><span class="pre">sslmode=require</span></code> when set to <code class="docutils literal notranslate"><span class="pre">&quot;true&quot;</span></code>.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">load_balance</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">load_balance</span></code></p></td>
 <td><p>No</p></td>
 <td><p>Off</p></td>
 <td><p>Enables YugabyteDB’s client-side load balancing across cluster nodes
@@ -583,37 +592,37 @@ topology-aware placement. Accepts <code class="docutils literal notranslate"><sp
 <code class="docutils literal notranslate"><span class="pre">&quot;only-rr&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;only-primary&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;prefer-rr&quot;</span></code>, and
 <code class="docutils literal notranslate"><span class="pre">&quot;prefer-primary&quot;</span></code>; any other value fails at connection time.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">topology_keys</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">topology_keys</span></code></p></td>
 <td><p>No</p></td>
 <td><p>None</p></td>
 <td><p>Comma-separated <code class="docutils literal notranslate"><span class="pre">cloud.region.zone[:preference]</span></code> list restricting
 <code class="docutils literal notranslate"><span class="pre">load_balance:</span> <span class="pre">&quot;any&quot;</span></code> to the given placements. Ignored unless
 <code class="docutils literal notranslate"><span class="pre">load_balance</span></code> is set.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">itersize</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">itersize</span></code></p></td>
 <td><p>No</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">20000</span></code></p></td>
 <td><p>Server-side cursor fetch size for non-FastSync scans.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">keyset_buckets</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">keyset_buckets</span></code></p></td>
 <td><p>No</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">3</span></code></p></td>
 <td><p>Number of hash buckets in this tap’s keyset scans, from <code class="docutils literal notranslate"><span class="pre">2</span></code> to
 <code class="docutils literal notranslate"><span class="pre">1024</span></code>. It must match the bucket count of every table’s
 <a class="reference internal" href="#required-indexes">Required indexes</a>. Changing it means rebuilding those indexes.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">limit</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">limit</span></code></p></td>
 <td><p>No</p></td>
 <td><p>Unlimited</p></td>
 <td><p>Bounds rows returned by an incremental query.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">debug_lsn</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">debug_lsn</span></code></p></td>
 <td><p>No</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
 <td><p>Adds the current LSN as an automatic stream property when set to
 <code class="docutils literal notranslate"><span class="pre">&quot;true&quot;</span></code>.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">fastsync_parallelism</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">fastsync_parallelism</span></code></p></td>
 <td><p>No</p></td>
 <td><p>CPU count</p></td>
 <td><p>Controls concurrent FastSync table exports.</p></td>
@@ -978,6 +987,104 @@ its bookmarks. Commits on unselected tables in the same database count as
 WAL messages. With <code class="docutils literal notranslate"><span class="pre">0</span></code>, an idle run lasts until <code class="docutils literal notranslate"><span class="pre">max_run_seconds</span></code>.</p>
 <p>On an idle source the slot does not move. The next run that receives a WAL
 message first acknowledges the committed bookmark from its input state.</p>
+<section id="final-acknowledgement-after-the-target-loads">
+<span id="yugabyte-final-feedback"></span><h3>Final acknowledgement after the target loads<a class="headerlink" href="#final-acknowledgement-after-the-target-loads" title="Link to this heading"></a></h3>
+<p>This applies to managed YugabyteDB runs into Snowflake or PostgreSQL that have
+an existing state file.</p>
+<p><strong>Why it matters.</strong> For every tablet a replication slot reads, YugabyteDB saves
+a checkpoint in its internal <code class="docutils literal notranslate"><span class="pre">system.cdc_state</span></code> table. That includes the
+master <code class="docutils literal notranslate"><span class="pre">sys.catalog</span></code> tablet, which slots read by default. Each tablet keeps
+its WAL only from that checkpoint onwards. YugabyteDB saves a tablet’s
+checkpoint only when all three of these happen:</p>
+<ol class="arabic simple">
+<li><p>The tap acknowledges, on its open replication connection, a change it
+received on that same connection.</p></li>
+<li><p>The connection then makes another read from that tablet.</p></li>
+<li><p>At least <code class="docutils literal notranslate"><span class="pre">cdc_state_checkpoint_update_interval_ms</span></code> (15 seconds by
+default) has passed since that tablet last saved its checkpoint.</p></li>
+</ol>
+<p>Acknowledging at the start of the next run, on a new connection, never meets
+these conditions for tablets that rarely change, such as <code class="docutils literal notranslate"><span class="pre">sys.catalog</span></code>. Their
+checkpoints then stay where they were when the slot was created. Once that WAL
+is older than <code class="docutils literal notranslate"><span class="pre">cdc_wal_retention_time_secs</span></code>, YugabyteDB deletes it, and the
+slot fails permanently with <code class="docutils literal notranslate"><span class="pre">The</span> <span class="pre">logs</span> <span class="pre">from</span> <span class="pre">index</span> <span class="pre">...</span> <span class="pre">have</span> <span class="pre">been</span> <span class="pre">garbage</span>
+<span class="pre">collected</span></code>. See <a class="reference internal" href="../../user_guide/troubleshooting.html#troubleshooting-yugabyte-wal-garbage-collected"><span class="std std-ref">YugabyteDB logs have been garbage collected</span></a>.</p>
+<p><strong>What the tap does.</strong> When a run reaches its boundary, the tap keeps the
+replication connection open. A run reaches its boundary when it receives a
+change committed after the run started, and it consumed at least one commit.
+Then:</p>
+<ol class="arabic simple">
+<li><p>The tap closes its data output, so downstream transformations, buffers and
+the target finish their final load.</p></li>
+<li><p>PipelineWise saves the target’s confirmed state immediately.</p></li>
+<li><p>The tap sends feedback two below that checkpoint on the open connection. It
+then checks <code class="docutils literal notranslate"><span class="pre">pg_replication_slots</span></code> until the slot reports it.</p></li>
+<li><p>The tap keeps the connection open for <code class="docutils literal notranslate"><span class="pre">final_feedback_hold_seconds</span></code>
+(default 20). It sends only status replies and reads no more changes.
+During this time YugabyteDB reads each tablet again and saves its new
+checkpoint. The tap then logs <code class="docutils literal notranslate"><span class="pre">Held</span> <span class="pre">replication</span> <span class="pre">session</span> <span class="pre">for</span> <span class="pre">20</span> <span class="pre">s</span> <span class="pre">after</span> <span class="pre">the</span>
+<span class="pre">final</span> <span class="pre">acknowledgement</span></code> and closes.</p></li>
+</ol>
+<p>The feedback point is the same as at the start of the next run. It still
+replays the last acknowledged transaction once.</p>
+<p>Set <code class="docutils literal notranslate"><span class="pre">final_feedback_hold_seconds</span></code> above the cluster’s
+<code class="docutils literal notranslate"><span class="pre">cdc_state_checkpoint_update_interval_ms</span></code> if you have changed that flag. A
+value of <code class="docutils literal notranslate"><span class="pre">0</span></code> closes as soon as the slot reports the acknowledgement. That
+moves the slot’s confirmed position but leaves per-tablet checkpoints where
+they were.</p>
+<p><strong>Runs that skip it.</strong> These runs close their connection as before, and their
+checkpoint is acknowledged at the start of the next run:</p>
+<ul class="simple">
+<li><p>runs that stop after <code class="docutils literal notranslate"><span class="pre">logical_poll_total_seconds</span></code> without a message;</p></li>
+<li><p>runs that reach <code class="docutils literal notranslate"><span class="pre">max_run_seconds</span></code>;</p></li>
+<li><p>runs that consume no commit;</p></li>
+<li><p>runs that fail.</p></li>
+</ul>
+<p>With no message past the boundary, the tap cannot prove that every earlier
+change has arrived, so it does not acknowledge anything newer.</p>
+<p><strong>Quiet sources.</strong> If a source has no new commits in its tracked tables for
+longer than <code class="docutils literal notranslate"><span class="pre">cdc_wal_retention_time_secs</span></code>, its checkpoints do not move. The
+slot can then expire or fail, and the pipeline needs a resync. This is the
+accepted trade-off for never acknowledging changes that might not have arrived
+yet.</p>
+<p><strong>New slots.</strong> A new slot reports <code class="docutils literal notranslate"><span class="pre">confirmed_flush_lsn</span></code> as <code class="docutils literal notranslate"><span class="pre">0/2</span></code> until it
+confirms a hybrid-time position. YugabyteDB ignores feedback sent during the
+tap’s sessions until then. Runs on such a slot skip the final acknowledgement
+and log that they leave it to the next run. After a FastSync creates or
+recreates a slot, expect this for the first few runs.</p>
+<p><strong>Failures.</strong> Final acknowledgement has a ten-minute deadline. After a timeout,
+failed target, unreadable state, or lost YugabyteDB connection, the tap logs a
+warning and closes without final feedback. This alone does not fail the run; a
+failed target still fails it. The next run resumes from the durable target
+checkpoint. A lost connection during the hold also logs a warning. The
+acknowledgement is already confirmed, and the next run advances the
+checkpoints.</p>
+<p><strong>Lag.</strong> Lag is lowest right after each run. Between runs no session is open,
+so <code class="docutils literal notranslate"><span class="pre">cdcsdk_flush_lag</span></code> grows until the next scheduled run.</p>
+<p><strong>Checking a slot’s checkpoints.</strong> Compare values across runs; they must rise
+after every run that consumed a commit:</p>
+<ul class="simple">
+<li><p>With YCQL enabled, query <code class="docutils literal notranslate"><span class="pre">SELECT</span> <span class="pre">tablet_id,</span> <span class="pre">checkpoint</span> <span class="pre">FROM</span>
+<span class="pre">system.cdc_state</span></code> with <code class="docutils literal notranslate"><span class="pre">ycqlsh</span></code> and filter on the slot’s
+<code class="docutils literal notranslate"><span class="pre">yb_stream_id</span></code> from <code class="docutils literal notranslate"><span class="pre">pg_replication_slots</span></code>.</p></li>
+<li><p>Without YCQL, search the yb-master log for <code class="docutils literal notranslate"><span class="pre">CDC</span> <span class="pre">Retention</span> <span class="pre">Barriers</span></code> on
+tablet <code class="docutils literal notranslate"><span class="pre">00000000000000000000000000000000</span></code>. YugabyteDB prints it at most
+about every five minutes while a slot is read.</p></li>
+</ul>
+<p><strong>Slots that do not read sys.catalog.</strong> On YugabyteDB 2026.1 the master decides
+whether a new slot reads <code class="docutils literal notranslate"><span class="pre">sys.catalog</span></code>, from the flags
+<code class="docutils literal notranslate"><span class="pre">ysql_yb_enable_implicit_dynamic_tables_logical_replication</span></code> and
+<code class="docutils literal notranslate"><span class="pre">cdc_enable_dynamic_schema_changes</span></code>. PipelineWise cannot choose it per slot.
+Setting the first flag to <code class="docutils literal notranslate"><span class="pre">false</span></code> on the masters and tservers stops new
+slots from reading <code class="docutils literal notranslate"><span class="pre">sys.catalog</span></code>. The trade-offs:</p>
+<ul class="simple">
+<li><p>The flag needs a rolling restart.</p></li>
+<li><p>It affects only slots created afterwards.</p></li>
+<li><p>The slot notices tables added to a publication only on its periodic refresh
+(<code class="docutils literal notranslate"><span class="pre">cdcsdk_publication_list_refresh_interval_secs</span></code>, 900 seconds by default).</p></li>
+</ul>
+<p>This is a cluster-wide decision for the database operators. It does not replace
+the final acknowledgement, because quiet user tables still need it.</p>
 <p>After an unexpected termination, restart the same tap without advancing
 state. Unacknowledged changes remain replayable while the slot exists.
 Checkpoints advance only after the tap consumes a transaction’s commit record.
@@ -1000,6 +1107,7 @@ so every LOG_BASED table gets a bookmark from the new slot. Monitor
 tearing down a tap: dropping a slot immediately after the last consumer
 disconnects can transiently fail with “slot is active.” See
 <a class="reference internal" href="../../concept/linux_pipes.html#stream-buffering"><span class="std std-ref">Stream buffering and acknowledgement</span></a> and <a class="reference internal" href="../../user_guide/troubleshooting.html#troubleshooting"><span class="std std-ref">Troubleshooting</span></a>.</p>
+</section>
 </section>
 </section>
 

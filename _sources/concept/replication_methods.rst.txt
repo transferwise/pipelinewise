@@ -73,6 +73,11 @@ progress-marker boundary after the target's final flush. PostgreSQL may still
 need older WAL to reconstruct decoding state at the next reconnect. See
 :ref:`postgres_final_feedback` for acknowledgement and recovery behaviour.
 
+Managed YugabyteDB runs into Snowflake or PostgreSQL that reach their
+hybrid-time boundary also acknowledge their checkpoint after the target's final
+flush, then stay connected briefly so YugabyteDB saves every tablet's
+checkpoint. See :ref:`yugabyte_final_feedback`.
+
 MySQL/MariaDB checkpoints wait for complete transactions and preserve each
 stream's acknowledged history. Unsupported binlog encodings and selected-table
 ``TRUNCATE`` stop replication; see :ref:`tap-mysql` for source settings and

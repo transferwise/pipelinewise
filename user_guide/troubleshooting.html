@@ -293,6 +293,8 @@
 <li class="toctree-l4"><a class="reference internal" href="#pgres-copy-both-and-no-message-from-the-libpq">PGRES_COPY_BOTH and no message from the libpq</a></li>
 <li class="toctree-l4"><a class="reference internal" href="#logical-streaming-requires-a-stream-abort-cb-callback">logical streaming requires a stream_abort_cb callback</a></li>
 <li class="toctree-l4"><a class="reference internal" href="#final-wal-acknowledgement-waits-or-times-out">Final WAL acknowledgement waits or times out</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#yugabytedb-final-acknowledgement-is-skipped-or-times-out">YugabyteDB final acknowledgement is skipped or times out</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#yugabytedb-logs-have-been-garbage-collected">YugabyteDB logs have been garbage collected</a></li>
 <li class="toctree-l4"><a class="reference internal" href="#log-based-replication-is-slow-or-falling-behind">LOG_BASED replication is slow or falling behind</a></li>
 <li class="toctree-l4"><a class="reference internal" href="#canceling-statement-due-to-conflict-with-recovery">Canceling statement due to conflict with recovery</a></li>
 <li class="toctree-l4"><a class="reference internal" href="#connection-already-closed">Connection already closed</a></li>
@@ -443,6 +445,14 @@ state until the unavailable boundary has been identified.</p>
 <tr class="row-even"><td><p><a class="reference internal" href="#troubleshooting-postgres-final-feedback"><span class="std std-ref">Final WAL acknowledgement waits or times out</span></a></p></td>
 <td><p>PostgreSQL to Snowflake</p></td>
 <td><p>Target final load, saved state, and source feedback confirmation.</p></td>
+</tr>
+<tr class="row-odd"><td><p><a class="reference internal" href="#troubleshooting-yugabyte-final-feedback"><span class="std std-ref">YugabyteDB final acknowledgement is skipped or times out</span></a></p></td>
+<td><p>YugabyteDB to Snowflake or PostgreSQL</p></td>
+<td><p>New-slot confirmation, target final load, and slot feedback confirmation.</p></td>
+</tr>
+<tr class="row-even"><td><p><a class="reference internal" href="#troubleshooting-yugabyte-wal-garbage-collected"><span class="std std-ref">YugabyteDB logs have been garbage collected</span></a></p></td>
+<td><p>YugabyteDB LOG_BASED</p></td>
+<td><p>Per-tablet slot checkpoints, WAL retention, and slot rebuild.</p></td>
 </tr>
 <tr class="row-odd"><td><p><a class="reference internal" href="#troubleshooting-postgres-recovery-conflict"><span class="std std-ref">Recovery conflict</span></a></p></td>
 <td><p>PostgreSQL replica reads</p></td>
@@ -730,6 +740,41 @@ state from retained WAL before delivering later transactions. Compare
 <code class="docutils literal notranslate"><span class="pre">restart_lsn</span></code> and <code class="docutils literal notranslate"><span class="pre">confirmed_flush_lsn</span></code> with the target checkpoint to
 distinguish old decoding history from unreported target progress. Their byte
 distances are WAL address ranges, not physical disk-read measurements.</p>
+</section>
+<section id="yugabytedb-final-acknowledgement-is-skipped-or-times-out">
+<span id="troubleshooting-yugabyte-final-feedback"></span><h4>YugabyteDB final acknowledgement is skipped or times out<a class="headerlink" href="#yugabytedb-final-acknowledgement-is-skipped-or-times-out" title="Link to this heading"></a></h4>
+<p>Managed YugabyteDB runs into Snowflake or PostgreSQL keep their replication
+connection open after they reach their boundary. The target must finish its
+final load and acknowledge its checkpoint before the tap confirms it to the
+slot. See <a class="reference internal" href="../connectors/taps/yugabyte.html#yugabyte-final-feedback"><span class="std std-ref">Final acknowledgement after the target loads</span></a>.</p>
+<p>If the log says the slot has not confirmed a position yet, the slot still reports
+<code class="docutils literal notranslate"><span class="pre">confirmed_flush_lsn</span></code> as <code class="docutils literal notranslate"><span class="pre">0/2</span></code>. This is expected for the first few runs after
+FastSync creates a slot. The run acknowledges its checkpoint at the start of the
+next run instead. No action is needed.</p>
+<p>If confirmation times out, compare Snowflake load completion, state-file write
+errors and the tap’s <code class="docutils literal notranslate"><span class="pre">Confirming</span> <span class="pre">final</span> <span class="pre">write</span></code> line in the same UTC interval.
+Then check connectivity to YugabyteDB. Finalization has a ten-minute deadline.
+An unconfirmed acknowledgement logs a warning but does not fail the run. The
+next run resumes from the durable target state.</p>
+</section>
+<section id="yugabytedb-logs-have-been-garbage-collected">
+<span id="troubleshooting-yugabyte-wal-garbage-collected"></span><h4>YugabyteDB logs have been garbage collected<a class="headerlink" href="#yugabytedb-logs-have-been-garbage-collected" title="Link to this heading"></a></h4>
+<p>Every run fails with an error like <code class="docutils literal notranslate"><span class="pre">The</span> <span class="pre">logs</span> <span class="pre">from</span> <span class="pre">index</span> <span class="pre">28279</span> <span class="pre">have</span> <span class="pre">been</span>
+<span class="pre">garbage</span> <span class="pre">collected</span> <span class="pre">and</span> <span class="pre">cannot</span> <span class="pre">be</span> <span class="pre">read</span></code>. The tablet in the error is often
+<code class="docutils literal notranslate"><span class="pre">00000000000000000000000000000000</span></code>, the master <code class="docutils literal notranslate"><span class="pre">sys.catalog</span></code> tablet.</p>
+<p>The slot’s saved checkpoint for that tablet did not move for longer than
+<code class="docutils literal notranslate"><span class="pre">cdc_wal_retention_time_secs</span></code>, so YugabyteDB deleted the WAL the slot still
+needed. <code class="docutils literal notranslate"><span class="pre">pg_replication_slots</span></code> can look healthy until then, because the
+slot’s restart position moves separately from per-tablet checkpoints. See
+<a class="reference internal" href="../connectors/taps/yugabyte.html#yugabyte-final-feedback"><span class="std std-ref">Final acknowledgement after the target loads</span></a> for how the tap keeps checkpoints moving and how
+to check them.</p>
+<p>The slot cannot recover. To recover:</p>
+<ol class="arabic simple">
+<li><p>Drop the slot.</p></li>
+<li><p>Run FastSync for the tap’s tables, which creates a new slot.</p></li>
+<li><p>Confirm that the run logs show <code class="docutils literal notranslate"><span class="pre">Held</span> <span class="pre">replication</span> <span class="pre">session</span></code> after the first
+few runs, and that the slot’s checkpoints rise from run to run.</p></li>
+</ol>
 </section>
 <section id="log-based-replication-is-slow-or-falling-behind">
 <span id="troubleshooting-postgres-logical-decoding-spill"></span><h4>LOG_BASED replication is slow or falling behind<a class="headerlink" href="#log-based-replication-is-slow-or-falling-behind" title="Link to this heading"></a></h4>
