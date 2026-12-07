@@ -42,7 +42,9 @@ tables must be discovered automatically.
 
 LOG_BASED replication also requires:
 
-- a connection to the writable primary;
+- a connection to the writable primary, or to a PostgreSQL 16 or later physical
+  standby with ``logical_replication_on_standby`` (see
+  :ref:`postgres_standby_logical_replication`);
 - ``wal_level=logical`` and sufficient ``max_replication_slots`` and
   ``max_wal_senders`` capacity;
 - the `wal2json <https://github.com/eulerto/wal2json>`_ plugin with format
@@ -103,6 +105,13 @@ Configuration
      - No
      - Primary host
      - Offloads FastSync reads; logical replication remains on the primary.
+       Not allowed with ``logical_replication_on_standby``.
+   * - ``logical_replication_on_standby``
+     - No
+     - ``false``
+     - Runs FastSync, slot operations, and LOG_BASED streaming on ``host``,
+       a PostgreSQL 16 or later physical standby. See
+       :ref:`postgres_standby_logical_replication`.
    * - ``filter_schemas``
      - No
      - All visible schemas
@@ -192,6 +201,91 @@ WAL. Final acknowledgement does not guarantee that every startup read disappears
 If the function is unavailable or inaccessible, replication continues using
 the captured current-WAL boundary. Fully filtered idle WAL may then require a
 later decodable message before the bookmark and acknowledgement can advance.
+
+.. _postgres_standby_logical_replication:
+
+Logical replication from a standby
+----------------------------------
+
+Set ``logical_replication_on_standby: true`` when ``host`` is a direct physical
+standby and the tap has no writer endpoint. The default, ``false``, keeps the
+primary route described above. Other taps are unaffected.
+
+The standby route requires:
+
+- PostgreSQL 16 or later on the standby. Enable logical decoding on both the
+  primary and the standby; on Amazon RDS, enable logical replication on both
+  instances. The standby needs ``wal2json`` and slot privileges.
+- A native Snowflake target. Managed Iceberg and PostgreSQL targets are refused.
+- A primary key on every LOG_BASED table, with ``REPLICA IDENTITY DEFAULT``,
+  ``FULL``, or ``USING INDEX`` on the key columns. Replayed changes merge and
+  delete by key.
+- Stable primary keys. An update that changes a key leaves the row with the old
+  key in Snowflake.
+- ``break_at_end_lsn: true`` (the default) and no ``replica_*``,
+  ``use_secondary``, or ``secondary_*`` settings.
+- A full FastSync copy to start each LOG_BASED table. ``sync_start_from`` and
+  ``partial_sync_table`` are refused for these tables.
+- A slot name, ``pipelinewise_<dbname>_<tap_id>``, that no other tap can use.
+  ``validate`` and ``import_config`` reject collisions.
+
+PostgreSQL recommends a physical replication slot between the primary and the
+standby, with ``hot_standby_feedback`` enabled. Without them, the primary can
+remove catalog rows the standby slot needs, and the standby invalidates it.
+
+The first FastSync creates the tap's slot on the standby before any bookmark.
+The standby finishes creating it only after the primary logs a
+running-transactions record. Creation fails after ten minutes. On a quiet
+primary, run ``SELECT pg_log_standby_snapshot()`` on the primary and retry.
+
+Each FastSync worker saves the standby's ``pg_last_wal_replay_lsn()`` as its
+bookmark and then copies the table. Singer replays from the earliest bookmark.
+A change already included in a copy can therefore be replayed and merged again.
+
+At startup, Singer samples the standby replay position. It stops after the first
+commit at or after that position. If no such commit exists, it stops as soon as
+the standby reports that it decoded past the position. The stop position becomes
+the saved checkpoint. Otherwise ``max_run_seconds`` or
+``logical_poll_total_seconds`` ends the run at its last complete commit.
+
+The standby route acknowledges the slot only up to state that PipelineWise has
+saved. It confirms the final position on the same standby after Snowflake loads
+it, as described in :ref:`postgres_final_feedback`. A failed load or state save
+leaves the slot at the previous saved position. The next run acknowledges that
+position.
+
+Standby replication sessions turn off the server's ``wal_sender_timeout``, so
+PostgreSQL never asks for a reply that could confirm unsaved progress. A
+connection lost without a TCP close keeps the slot in use until TCP keepalives
+end it.
+
+Before copying or streaming, PipelineWise refuses to continue when:
+
+- ``host`` is not in recovery, for example after promotion, or runs PostgreSQL
+  older than 16;
+- the slot is missing while LOG_BASED state exists;
+- the slot belongs to another database or plugin, was synchronized from the
+  primary, is in use, or was invalidated; or
+- the slot confirms a position after the earliest saved bookmark.
+
+The last case means that something outside the tap advanced or recreated the
+slot, and changes may be missing. Keep scheduled runs stopped, resolve the
+cause, and resync with an unfiltered ``fast_sync``.
+
+Operate a standby tap as follows:
+
+- Stop the tap before ``import_config``. Import refuses while a standby tap is
+  running, so a run never mixes old and new configuration.
+- Import refuses to change ``host``, ``port``, ``dbname``, or
+  ``logical_replication_on_standby`` while LOG_BASED state exists. To move the
+  tap, stop it, retire its slot, and remove its LOG_BASED bookmarks. Then import;
+  FastSync reloads the tables.
+- ``reset_state`` is refused. Use an unfiltered ``fast_sync``. It checks the
+  standby, keyed tables, and slot before clearing bookmarks and recreating the
+  slot.
+- Removing the tap drops only its own inactive slot, using the configuration
+  imported before the removal.
+- Monitor retained WAL in ``pg_replication_slots`` on the standby.
 
 After an unexpected termination, restart the same tap without advancing state.
 Unacknowledged WAL remains replayable while the slot exists. Resync only when the

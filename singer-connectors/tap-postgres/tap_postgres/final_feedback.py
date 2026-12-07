@@ -82,6 +82,8 @@ class PendingFeedback:
     confirmed: bool = False
     metadata_connection: connection | None = None
     last_status_sent_at: float = 0.0
+    # Status replies carry psycopg2's flush position, which may hold a keepalive wal_end beyond saved state.
+    send_status: bool = True
 
 
 class FinalFeedbackCoordinator:
@@ -103,12 +105,13 @@ class FinalFeedbackCoordinator:
         return cls(state_file)
 
     def retain(self, conn: connection, cur: ReplicationCursor, conn_info: dict[str, Any],
-               logical_streams: list[dict], safe_lsn: int, slot_name: str) -> None:
+               logical_streams: list[dict], safe_lsn: int, slot_name: str, *, send_status: bool = True) -> None:
         """Take ownership after the final committed boundary STATE has been emitted."""
         if self.finished:
             raise FinalFeedbackError('Cannot retain a replication session after terminal output')
         self.sessions.append(PendingFeedback(conn, cur, copy.deepcopy(conn_info),
-                                             copy.deepcopy(logical_streams), safe_lsn, slot_name))
+                                             copy.deepcopy(logical_streams), safe_lsn, slot_name,
+                                             send_status=send_status))
 
     @staticmethod
     def _remaining_seconds(deadline: float) -> float:
@@ -145,7 +148,7 @@ class FinalFeedbackCoordinator:
             extensions.set_wait_callback(previous_callback)
 
     def _confirm_receipt(self, session: PendingFeedback, deadline: float) -> bool:
-        """Read the primary slot watermark; never advance or alter a slot through SQL."""
+        """Read the slot watermark on the replication host; never advance or alter a slot through SQL."""
         with self._metadata_deadline(deadline):
             return self._read_slot_confirmation(session, deadline)
 
@@ -178,7 +181,8 @@ class FinalFeedbackCoordinator:
             acknowledged_lsn = read_target_acknowledged_lsn(self.state_file, session.logical_streams, -1)
             self._remaining_seconds(deadline)
             if acknowledged_lsn < session.safe_lsn:
-                self._send_status_if_due(session)
+                if session.send_status:
+                    self._send_status_if_due(session)
                 return
             LOGGER.info('Confirming final write up to %s, flush to %s (slot %s)',
                         self._lsn_text(session.safe_lsn), self._lsn_text(session.safe_lsn), session.slot_name)

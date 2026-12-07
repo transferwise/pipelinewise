@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import os
 import sys
 import multiprocessing
 
@@ -124,6 +125,35 @@ def get_resync_size_errors(tap_config, tables, maximum_table_size):
     return errors
 
 
+def _selected_log_based_tables(properties) -> set:
+    tables = set()
+    for stream in properties.get('streams', []):
+        table_meta = next((item.get('metadata', {}) for item in stream.get('metadata', [])
+                           if isinstance(item, dict) and not item.get('breadcrumb')), {})
+        if table_meta.get('selected') and table_meta.get('replication-method') == 'LOG_BASED':
+            tables.add(f"{table_meta.get('schema-name')}.{stream.get('table_name', stream['stream'])}")
+    return tables
+
+
+def prepare_standby_replication(args: Namespace) -> None:
+    """Create or validate the standby slot once, before any worker reads a bookmark."""
+    if not FastSyncTapPostgres.logical_replication_on_standby(args.tap):
+        return
+    log_based_tables = _selected_log_based_tables(args.properties)
+    copied_tables = set(args.tables)
+    if not log_based_tables & copied_tables:
+        return
+    state = utils.load_json(args.state) if args.state and os.path.exists(args.state) else {}
+    # Bookmarks of tables copied now are replaced; the others must still be continuable from the slot.
+    saved_lsns = [
+        bookmark['lsn'] for stream_id, bookmark in (state.get('bookmarks') or {}).items()
+        if stream_id.replace('-', '.', 1) in log_based_tables - copied_tables
+        and isinstance(bookmark, dict) and type(bookmark.get('lsn')) is int
+    ]
+    FastSyncTapPostgres.prepare_standby_replication(
+        args.tap, sorted(log_based_tables & copied_tables), min(saved_lsns, default=None))
+
+
 def main_impl():
     """Main sync logic"""
     args = utils.parse_args(REQUIRED_CONFIG_KEYS)
@@ -151,6 +181,7 @@ def main_impl():
 
     # Start loading tables in parallel in spawning processes
     if not table_sync_excs:
+        prepare_standby_replication(args)
         with multiprocessing.Pool(pool_size) as proc:
             table_sync_excs = list(
                 filter(

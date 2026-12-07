@@ -52,6 +52,9 @@
         "use_message_key": {
           "type": "boolean"
         },
+        "logical_replication_on_standby": {
+          "type": "boolean"
+        },
         "limit": {
           "type": "integer",
           "minimum": 1000,
