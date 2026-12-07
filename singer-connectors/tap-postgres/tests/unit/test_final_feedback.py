@@ -388,3 +388,18 @@ def test_sync_hands_off_only_single_database_catalogs(monkeypatch, database_name
     assert sync_logical.call_count == len(database_names)
     assert all(entry.kwargs == expected_options for entry in sync_logical.call_args_list)
     coordinator.retain.assert_not_called()
+
+
+def test_standby_session_sends_no_feedback_when_the_target_does_not_save_its_boundary(managed_session, monkeypatch):
+    session = managed_session
+    session.state_file.write_text(json.dumps(state_at(first=100, second=100)), encoding='utf-8')
+    coordinator = feedback.FinalFeedbackCoordinator(str(session.state_file))
+    coordinator.retain(session.conn, session.cursor, session.config, session.streams, 200, 'slot', send_status=False)
+    clock = [0.0]
+    monkeypatch.setattr(feedback.time, 'monotonic', lambda: clock[0])
+    feedback.select.side_effect = lambda *_: clock.__setitem__(0, clock[0] + feedback.STATUS_INTERVAL_SECONDS)
+
+    with pytest.raises(feedback.FinalFeedbackError, match='Timed out'):
+        coordinator.finish()
+
+    session.cursor.send_feedback.assert_not_called()

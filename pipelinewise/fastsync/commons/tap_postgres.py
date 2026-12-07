@@ -11,7 +11,7 @@ from singer.logger import log_source_host
 import psycopg2.extras
 
 from argparse import Namespace
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, List, Optional
 
 
 from . import utils, split_gzip
@@ -23,10 +23,22 @@ from ...utils import safe_column_name
 
 LOGGER = logging.getLogger(__name__)
 MIN_SUPPORTED_POSTGRES_VERSION = 140000
+MIN_STANDBY_DECODING_VERSION = 160000
+# A standby creates a logical slot only after the primary logs a running-transactions record.
+STANDBY_SLOT_CREATION_TIMEOUT_SECONDS = 600
 
 
 class UnsupportedPostgresVersionError(RuntimeError):
     """The source server is older than the supported PostgreSQL version floor."""
+
+
+class StandbyReplicationError(RuntimeError):
+    """The standby or its tap slot cannot support or continue LOG_BASED replication."""
+
+
+def _lsn_to_int(lsn: str) -> int:
+    file, index = lsn.split('/')
+    return (int(file, 16) << 32) + int(index, 16)
 
 
 class FastSyncTapPostgres:
@@ -125,6 +137,14 @@ class FastSyncTapPostgres:
         )
         LOGGER.debug('Connection to Primary server created.')
 
+        if cls.logical_replication_on_standby(connection_config):
+            try:
+                with connection.cursor() as cur:
+                    cls._retire_standby_slot(cur, connection_config, drop=True)
+            finally:
+                connection.close()
+            return
+
         try:
             slot_name = cls.__get_slot_name(
                 connection, connection_config['dbname'], connection_config['tap_id']
@@ -147,10 +167,19 @@ class FastSyncTapPostgres:
         """Validate one tap-specific slot, invalidate state, then replace the slot."""
         LOGGER.info('Attempting to reset slot ...')
 
+        on_standby = cls.logical_replication_on_standby(connection_config)
         connection = cls.get_connection(connection_config, prioritize_primary=True)
         try:
             with connection.cursor() as cur:
+                if on_standby:
+                    cls._require_standby(cur)
                 slot_name, slot_exists = cls._preflight_slot_reset(cur, connection_config)
+                standby_slot = cls._read_standby_slot(cur, slot_name) if on_standby and slot_exists else None
+                if standby_slot is not None and standby_slot[9]:
+                    raise StandbyReplicationError(
+                        f'Cannot reset PostgreSQL slot "{slot_name}": it was synchronized from the primary and '
+                        'cannot be dropped on the standby. No source or state changes were made.'
+                    )
                 # State must be durable before DROP: losing its response cannot restore the old WAL boundary.
                 backup_path = before_reset()
                 phase = 'drop' if slot_exists else 'create'
@@ -160,10 +189,7 @@ class FastSyncTapPostgres:
                         cur.execute('SELECT pg_drop_replication_slot(%s)', (slot_name,))
                     phase = 'create'
                     LOGGER.info('Creating the slot "%s"', slot_name)
-                    cur.execute(
-                        'SELECT * FROM pg_create_logical_replication_slot(%s, %s)',
-                        (slot_name, 'wal2json'),
-                    )
+                    cls._create_logical_slot(cur, slot_name, on_standby)
                 except psycopg2.Error as exc:
                     raise RuntimeError(
                         f'PostgreSQL slot reset failed during {phase} for "{slot_name}"; '
@@ -212,6 +238,189 @@ class FastSyncTapPostgres:
                     'and belong to the configured database. No source or state changes were made.'
                 )
         return slot_name, slot_name in slots
+
+    @staticmethod
+    def logical_replication_on_standby(connection_config: Dict) -> bool:
+        """Return whether the tap opted in to logical replication from its physical standby host."""
+        return connection_config.get('logical_replication_on_standby') is True
+
+    @staticmethod
+    def standby_slot_name(connection_config: Dict) -> str:
+        """Return the tap-specific slot, the only slot the standby route creates, uses or drops."""
+        return utils.generate_replication_slot_name(connection_config['dbname'], connection_config['tap_id'])
+
+    @staticmethod
+    def _require_standby(cursor) -> None:
+        """Refuse a host that is not a PostgreSQL 16+ standby before any slot or state change."""
+        cursor.execute("SELECT pg_is_in_recovery(), current_setting('server_version_num')::int")
+        in_recovery, server_version = cursor.fetchone()
+        if server_version < MIN_STANDBY_DECODING_VERSION:
+            raise StandbyReplicationError(
+                'logical_replication_on_standby requires PostgreSQL 16 or later; '
+                f'the configured host reports server_version_num {server_version}. No slot or state changes were made.'
+            )
+        if not in_recovery:
+            raise StandbyReplicationError(
+                'logical_replication_on_standby is enabled, but the configured host is not in recovery and may have '
+                'been promoted. No slot or state changes were made.'
+            )
+
+    @staticmethod
+    def _read_standby_slot(cursor, slot_name: str) -> Optional[tuple]:
+        # PostgreSQL 17 adds synced: a slot copied from the primary cannot be decoded or dropped on the standby.
+        cursor.execute(
+            'SELECT database, plugin, slot_type, temporary, active, wal_status, conflicting, restart_lsn IS NULL, '
+            "confirmed_flush_lsn::text, COALESCE((to_jsonb(slot) ->> 'synced')::boolean, FALSE) "
+            'FROM pg_replication_slots AS slot WHERE slot_name = %s',
+            (slot_name,),
+        )
+        return cursor.fetchone()
+
+    @staticmethod
+    def _validate_standby_slot(slot_name: str, slot: tuple, dbname: str, earliest_lsn: Optional[int]) -> None:
+        """Refuse a foreign, active, invalidated or ahead slot before COPY or consumption."""
+        database, plugin, slot_type, temporary, active, wal_status, conflicting, restart_missing, confirmed, synced = (
+            slot
+        )
+        resync = 'Keep scheduled runs stopped and resync the tap with an unfiltered fast_sync.'
+        if database != dbname or plugin != 'wal2json' or slot_type != 'logical' or temporary or synced:
+            raise StandbyReplicationError(
+                f'Replication slot "{slot_name}" does not belong to this tap: it must be a persistent wal2json logical '
+                'slot in the configured database, created on the standby.'
+            )
+        if active:
+            raise StandbyReplicationError(f'Replication slot "{slot_name}" is in use by another session.')
+        if conflicting or wal_status == 'lost' or restart_missing or confirmed is None:
+            raise StandbyReplicationError(f'Replication slot "{slot_name}" was invalidated on the standby. {resync}')
+        if wal_status == 'unreserved':
+            LOGGER.warning('Replication slot %s retains WAL beyond max_slot_wal_keep_size and may be invalidated',
+                           slot_name)
+        if earliest_lsn is not None and _lsn_to_int(confirmed) > earliest_lsn:
+            raise StandbyReplicationError(
+                f'Replication slot "{slot_name}" confirms {confirmed}, after the earliest saved LOG_BASED bookmark. '
+                f'It was advanced or recreated outside this tap and changes in between may be missing. {resync}'
+            )
+
+    @staticmethod
+    def _create_logical_slot(cursor, slot_name: str, on_standby: bool) -> None:
+        """Create the tap slot; bound the standby wait for a running-transactions record from the primary."""
+        if not on_standby:
+            cursor.execute('SELECT * FROM pg_create_logical_replication_slot(%s, %s)', (slot_name, 'wal2json'))
+            return
+        cursor.execute('SET statement_timeout = %s', (STANDBY_SLOT_CREATION_TIMEOUT_SECONDS * 1000,))
+        try:
+            cursor.execute('SELECT * FROM pg_create_logical_replication_slot(%s, %s)', (slot_name, 'wal2json'))
+        finally:
+            cursor.execute('RESET statement_timeout')
+
+    @classmethod
+    def _require_keyed_tables(cls, cursor, tables: List[str]) -> None:
+        """Require a primary key that also identifies deletes, so replay converges through keyed merges."""
+        unkeyed = []
+        for table in tables:
+            schema_name, table_name = table.split('.', 1)
+            cursor.execute(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_index AS primary_key
+                     WHERE primary_key.indrelid = table_class.oid AND primary_key.indisprimary
+                       AND (table_class.relreplident IN ('d', 'f') OR EXISTS (
+                           SELECT 1 FROM pg_catalog.pg_index AS identity
+                            WHERE identity.indrelid = table_class.oid AND identity.indisreplident
+                              AND ARRAY(SELECT key.attnum FROM unnest(identity.indkey) WITH ORDINALITY
+                                          AS key(attnum, position)
+                                         WHERE key.position <= identity.indnkeyatts ORDER BY key.attnum)
+                                = ARRAY(SELECT key.attnum FROM unnest(primary_key.indkey) WITH ORDINALITY
+                                          AS key(attnum, position)
+                                         WHERE key.position <= primary_key.indnkeyatts ORDER BY key.attnum)
+                       ))
+                )
+                FROM pg_catalog.pg_class AS table_class
+                JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = table_class.relnamespace
+                WHERE namespace.nspname = %s AND table_class.relname = %s
+                """,
+                (schema_name, table_name),
+            )
+            row = cursor.fetchone()
+            if row is None or row[0] is not True:
+                unkeyed.append(table)
+        if unkeyed:
+            raise StandbyReplicationError(
+                f'LOG_BASED tables {", ".join(unkeyed)} need a primary key and REPLICA IDENTITY DEFAULT, FULL or '
+                'USING INDEX on the key columns to replicate from a standby.'
+            )
+
+    @classmethod
+    def validate_standby_tables(cls, connection_config: Dict, log_based_tables: List[str]) -> None:
+        """Check the standby and keyed LOG_BASED tables before an unfiltered resync drops the slot."""
+        connection = cls.get_connection(connection_config, prioritize_primary=True)
+        try:
+            with connection.cursor() as cur:
+                cls._require_standby(cur)
+                cls._require_keyed_tables(cur, log_based_tables)
+        finally:
+            connection.close()
+
+    @classmethod
+    def prepare_standby_replication(
+        cls, connection_config: Dict, log_based_tables: List[str], earliest_saved_lsn: Optional[int],
+    ) -> None:
+        """Validate the standby, keyed tables and the exact tap slot, creating it before any bookmark is read."""
+        connection = cls.get_connection(connection_config, prioritize_primary=True)
+        try:
+            with connection.cursor() as cur:
+                cls._require_standby(cur)
+                cls._require_keyed_tables(cur, log_based_tables)
+                slot_name = cls.standby_slot_name(connection_config)
+                slot = cls._read_standby_slot(cur, slot_name)
+                if slot is not None:
+                    cls._validate_standby_slot(slot_name, slot, connection_config['dbname'], earliest_saved_lsn)
+                    return
+                if earliest_saved_lsn is not None:
+                    raise StandbyReplicationError(
+                        f'Replication slot "{slot_name}" is missing on the standby, but the tap has saved LOG_BASED '
+                        'state. Keep scheduled runs stopped and resync the tap with an unfiltered fast_sync.'
+                    )
+                LOGGER.info('Creating the slot "%s" on the standby', slot_name)
+                try:
+                    cls._create_logical_slot(cur, slot_name, on_standby=True)
+                except psycopg2.errors.QueryCanceled as exc:
+                    raise StandbyReplicationError(
+                        f'Timed out after {STANDBY_SLOT_CREATION_TIMEOUT_SECONDS} seconds creating slot "{slot_name}" '
+                        'on the standby. On a quiet primary, run SELECT pg_log_standby_snapshot() on the primary '
+                        'and retry. No bookmarks were written.'
+                    ) from exc
+        finally:
+            connection.close()
+
+    @classmethod
+    def check_standby_slot_retirement(cls, connection_config: Dict) -> None:
+        """Refuse to remove a standby tap whose slot is in use or does not belong to it."""
+        connection = cls.get_connection(connection_config, prioritize_primary=True)
+        try:
+            with connection.cursor() as cur:
+                cls._retire_standby_slot(cur, connection_config, drop=False)
+        finally:
+            connection.close()
+
+    @classmethod
+    def _retire_standby_slot(cls, cursor, connection_config: Dict, *, drop: bool) -> None:
+        slot_name = cls.standby_slot_name(connection_config)
+        slot = cls._read_standby_slot(cursor, slot_name)
+        if slot is None:
+            LOGGER.info('Replication slot "%s" does not exist; nothing to drop', slot_name)
+            return
+        database, plugin, slot_type, temporary, active = slot[:5]
+        if (database != connection_config['dbname'] or plugin != 'wal2json' or slot_type != 'logical' or temporary
+                or slot[9]):
+            raise StandbyReplicationError(
+                f'Replication slot "{slot_name}" does not belong to this tap; it was not dropped.'
+            )
+        if active:
+            raise StandbyReplicationError(f'Replication slot "{slot_name}" is in use; stop its reader first.')
+        if drop:
+            LOGGER.info('Dropping the slot "%s"', slot_name)
+            cursor.execute('SELECT pg_drop_replication_slot(%s)', (slot_name,))
 
     @classmethod
     def get_connection(
@@ -396,6 +605,9 @@ class FastSyncTapPostgres:
         """
         Get the actual wal position in Postgres
         """
+        if self.logical_replication_on_standby(self.connection_config):
+            return self._fetch_standby_replay_pos()
+
         # Create replication slot dedicated connection
         # Always use Primary server for creating replication_slot
         self.primary_host_conn = self.get_connection(
@@ -420,6 +632,22 @@ class FastSyncTapPostgres:
         lsn = (int(file, 16) << 32) + int(index, 16)
 
         return {'lsn': lsn, 'version': 1}
+
+    def _fetch_standby_replay_pos(self):
+        """Read the replay position on the COPY connection after the slot was prepared before workers started."""
+        slot_name = self.standby_slot_name(self.connection_config)
+        result = self.query(
+            'SELECT pg_is_in_recovery() AS in_recovery, pg_last_wal_replay_lsn()::text AS replay_lsn, '
+            'EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = %s) AS slot_exists',
+            (slot_name,),
+        )[0]
+        if not result['slot_exists']:
+            raise StandbyReplicationError(
+                f'Replication slot "{slot_name}" must exist on the standby before a bookmark is read'
+            )
+        if not result['in_recovery'] or result['replay_lsn'] is None:
+            raise StandbyReplicationError('The configured host is no longer a standby; no bookmark was saved')
+        return {'lsn': _lsn_to_int(result['replay_lsn']), 'version': 1}
 
     def fetch_current_incremental_key_pos(self, table, replication_key):
         """

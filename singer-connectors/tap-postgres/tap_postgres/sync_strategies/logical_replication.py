@@ -9,6 +9,7 @@ import singer
 import warnings
 import hashlib
 
+from dataclasses import dataclass
 from select import select
 from psycopg2 import sql
 from singer import metadata, utils
@@ -35,10 +36,20 @@ FALLBACK_DATETIME = '9999-12-31T23:59:59.999+00:00'
 FALLBACK_DATE = '9999-12-31T00:00:00+00:00'
 WAL_PROGRESS_MESSAGE_PREFIX = 'pipelinewise'
 WAL_PROGRESS_MESSAGE_CONTENT = 'wal_progress'
+STANDBY_MIN_SERVER_VERSION = 160000
+# psycopg2 sends its flush position on this interval, including any keepalive wal_end it adopted after the last
+# acknowledged message. The standby route sends feedback itself, only after the target saves the position.
+STANDBY_STATUS_INTERVAL_SECONDS = 10 ** 7
+# A sender timeout makes PostgreSQL request a reply, which psycopg2 answers with that same flush position.
+STANDBY_WAL_SENDER_TIMEOUT_MS = 0
 
 
 class ReplicationSlotNotFoundError(Exception):
     """Custom exception when replication slot not found"""
+
+
+class StandbyReplicationError(RuntimeError):
+    """The standby or its tap slot cannot continue the saved logical replication history."""
 
 
 class UnsupportedPayloadKindError(Exception):
@@ -754,13 +765,13 @@ def _write_lsn_state(state, logical_streams, lsn):
     return state
 
 
-def _start_replication(cur, logical_streams, slot, start_lsn, decimal_target=None):
-    wal_sender_timeout = 10800000  # 10800000ms = 3 hours
+def _start_replication(cur, logical_streams, slot, start_lsn, decimal_target=None,
+                       status_interval=FEEDBACK_POLL_INTERVAL, wal_sender_timeout=10800000):  # 3 hours
     LOGGER.info('Set session wal_sender_timeout = %i milliseconds', wal_sender_timeout)
     cur.execute(f"SET SESSION wal_sender_timeout = {wal_sender_timeout}")
 
     parameters = {'slot_name': slot, 'decode': True, 'start_lsn': start_lsn,
-                  'status_interval': FEEDBACK_POLL_INTERVAL}
+                  'status_interval': status_interval}
     options = {
         'format-version': 2, 'include-transaction': True, 'include-timestamp': True,
         'include-types': bool(decimal_target), 'actions': 'insert,update,delete',
@@ -961,6 +972,238 @@ def sync_tables(conn_info, logical_streams, state, end_lsn, state_file,  # noqa:
                     singer.write_message(singer.StateMessage(value=copy.deepcopy(state)))
             if final_feedback is not None and completed_marker_stop:
                 final_feedback.retain(conn, cur, conn_info, logical_streams, completed_wal_progress_lsn, slot)
+                retained = True
+        finally:
+            if not retained:
+                try:
+                    if cur is not None:
+                        cur.close()
+                finally:
+                    conn.close()
+
+    return state
+
+
+def standby_slot_name(conn_info):
+    """Return the tap-specific slot name, the only slot the standby route uses."""
+    return generate_replication_slot_name(conn_info['dbname'], conn_info['tap_id'])
+
+
+def verify_standby_slot(conn_info, slot_name, earliest_lsn):
+    """Check the standby and its tap slot against saved state, then sample the standby replay position.
+
+    Returns the replay LSN and the slot's confirmed flush LSN.
+
+    The standby route acknowledges only positions the target has saved. A slot that confirms a later position was
+    advanced or recreated elsewhere and may have skipped changes, so it is refused like a foreign or invalid slot.
+    """
+    conn = post_db.open_connection(conn_info, False, True)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_is_in_recovery(), current_setting('server_version_num')::int")
+            in_recovery, server_version = cur.fetchone()
+            if server_version < STANDBY_MIN_SERVER_VERSION:
+                raise StandbyReplicationError(
+                    'logical_replication_on_standby requires PostgreSQL 16 or later; '
+                    f'the configured host reports server_version_num {server_version}')
+            if not in_recovery:
+                raise StandbyReplicationError(
+                    'logical_replication_on_standby is enabled, but the configured host is not in recovery and '
+                    'may have been promoted. Keep scheduled runs stopped and resync the tap from a standby.')
+            cur.execute(
+                'SELECT database, plugin, slot_type, temporary, active, wal_status, conflicting, '
+                "restart_lsn IS NULL, confirmed_flush_lsn::text, COALESCE((to_jsonb(slot) ->> 'synced')::boolean, "
+                'FALSE) FROM pg_replication_slots AS slot WHERE slot_name = %s',
+                (slot_name,))
+            slot = cur.fetchone()
+            _validate_standby_slot(conn_info['dbname'], slot_name, slot, earliest_lsn)
+            cur.execute('SELECT pg_last_wal_replay_lsn()::text')
+            replay_lsn = lsn_to_int(cur.fetchone()[0])
+    finally:
+        conn.close()
+    if replay_lsn is None:
+        raise StandbyReplicationError('The standby did not report a WAL replay position')
+    return replay_lsn, lsn_to_int(slot[8])
+
+
+def _validate_standby_slot(dbname, slot_name, slot, earliest_lsn):
+    resync = 'Keep scheduled runs stopped and resync the tap with an unfiltered fast_sync.'
+    if slot is None:
+        raise StandbyReplicationError(
+            f'Replication slot "{slot_name}" is missing on the standby, but the tap has saved LOG_BASED state. '
+            f'{resync}')
+    database, plugin, slot_type, temporary, active, wal_status, conflicting, restart_missing, confirmed, synced = slot
+    if database != dbname or plugin != 'wal2json' or slot_type != 'logical' or temporary or synced:
+        raise StandbyReplicationError(
+            f'Replication slot "{slot_name}" does not belong to this tap: it must be a persistent wal2json logical '
+            'slot in the configured database, created on the standby.')
+    if active:
+        raise StandbyReplicationError(f'Replication slot "{slot_name}" is in use by another session.')
+    if conflicting or wal_status == 'lost' or restart_missing or confirmed is None:
+        raise StandbyReplicationError(f'Replication slot "{slot_name}" was invalidated on the standby. {resync}')
+    if wal_status == 'unreserved':
+        LOGGER.warning('Replication slot %s retains WAL beyond max_slot_wal_keep_size and may be invalidated',
+                       slot_name)
+    if lsn_to_int(confirmed) > earliest_lsn:
+        raise StandbyReplicationError(
+            f'Replication slot "{slot_name}" confirms {confirmed}, after the earliest saved LOG_BASED bookmark '
+            f'{int_to_lsn(earliest_lsn)}. It was advanced or recreated outside this tap and changes in between may '
+            f'be missing. {resync}')
+
+
+@dataclass
+class _StandbyProgress:
+    """Positions one standby session has proven; only these reach state or slot feedback."""
+
+    fence_lsn: int
+    acknowledged_lsn: int
+    boundary_lsn: int | None = None
+    first_commit_lsn: int | None = None
+    latest_lsn: int | None = None
+    in_transaction: bool = False
+    commits_since_state: int = 0
+    stopped: bool = False
+
+    def receive(self, msg, action):
+        self.latest_lsn = msg.data_start if self.latest_lsn is None else max(self.latest_lsn, msg.data_start)
+        if action == 'B':
+            self.in_transaction = True
+        elif action == 'C':
+            # wal2json reports a commit at the end of its record, as pg_last_wal_replay_lsn() reports replay.
+            self.in_transaction = False
+            self.boundary_lsn = msg.data_start
+            if self.first_commit_lsn is None:
+                self.first_commit_lsn = msg.data_start
+            self.commits_since_state += 1
+            self.stopped = msg.data_start >= self.fence_lsn
+
+    def idle(self, wal_end):
+        # A keepalive follows all output for the WAL before its wal_end. Past the fence, with no transaction in
+        # flight, no commit remains to deliver before it.
+        if not self.in_transaction and wal_end >= self.fence_lsn:
+            self.boundary_lsn = wal_end
+            self.stopped = True
+
+    def feedback_lsn(self, target_lsn):
+        """Return a target-saved position that is safe to acknowledge now, or None."""
+        # psycopg2 adopts a keepalive's wal_end as its flush position once feedback reaches the last message
+        # received, and sends the larger of that and any requested position. Acknowledging below the last message
+        # between transactions avoids adoption; requiring a saved commit from this session puts the requested
+        # position beyond any keepalive adopted before the first message.
+        if (self.in_transaction or self.first_commit_lsn is None or target_lsn < self.first_commit_lsn
+                or not self.acknowledged_lsn < target_lsn < self.latest_lsn):
+            return None
+        self.acknowledged_lsn = target_lsn
+        return target_lsn
+
+
+def _read_standby_message(cur, progress, logical_streams, state, time_extracted, conn_info):
+    """Consume one decoded message, or record an idle position and wait briefly. Return the state and whether
+    a message arrived."""
+    msg = cur.read_message()
+    if not msg:
+        progress.idle(cur.wal_end)
+        if not progress.stopped:
+            try:
+                select([cur], [], [], 1)
+            except InterruptedError:
+                pass
+        return state, False
+
+    try:
+        message_payload = parse_wal_payload(msg.payload, conn_info)
+    except (TypeError, ValueError):
+        message_payload = {}
+    state = consume_message(logical_streams, state, msg, time_extracted, conn_info, message_payload=message_payload)
+    progress.receive(msg, message_payload.get('action'))
+    if not progress.stopped and progress.commits_since_state >= UPDATE_BOOKMARK_PERIOD:
+        state = _write_lsn_state(state, logical_streams, progress.boundary_lsn)
+        progress.commits_since_state = 0
+    return state, True
+
+
+def _write_standby_final_state(state, logical_streams, boundary_lsn, saved_lsns):
+    """Publish the session's last proven boundary, or restore the saved bookmarks if it proved none."""
+    if boundary_lsn is not None:
+        return _write_lsn_state(state, logical_streams, boundary_lsn)
+    for stream_id, lsn in saved_lsns.items():
+        state = singer.write_bookmark(state, stream_id, 'lsn', lsn)
+    singer.write_message(singer.StateMessage(value=copy.deepcopy(state)))
+    return state
+
+
+def sync_tables_on_standby(conn_info, logical_streams, state, state_file,
+                           final_feedback: FinalFeedbackCoordinator | None = None):
+    """Stream the tap slot on a physical standby up to the first proven boundary at or after its replay position.
+
+    A standby cannot write the progress marker, so the replay position sampled at startup is the stop fence. State
+    and feedback move only to boundaries with nothing in flight, and feedback follows saved target state.
+    """
+    start_lsn = _minimum_acknowledged_lsn(state, logical_streams)
+    saved_lsns = {stream['tap_stream_id']: singer.get_bookmark(state, stream['tap_stream_id'], 'lsn')
+                  for stream in logical_streams}
+    slot = standby_slot_name(conn_info)
+    fence_lsn, confirmed_lsn = verify_standby_slot(conn_info, slot, start_lsn)
+    # Starting from the slot's own position lets this session acknowledge state an earlier run saved but did not.
+    progress = _StandbyProgress(fence_lsn=fence_lsn, acknowledged_lsn=confirmed_lsn)
+    time_extracted = utils.now()
+    start_run_timestamp = datetime.datetime.utcnow()
+    max_run_seconds = conn_info['max_run_seconds']
+    logical_poll_total_seconds = conn_info['logical_poll_total_seconds'] or 10800  # 3 hours
+
+    for stream in logical_streams:
+        sync_common.send_schema_message(stream, ['lsn'], record_update_mode=sync_common.PATCH_RECORD_UPDATE_MODE)
+
+    conn = post_db.open_connection(conn_info, True, True)
+    cur = None
+    streaming = False
+    finished = False
+    retained = False
+    try:
+        cur = conn.cursor()
+        decimal_options = {'decimal_target': conn_info['decimal_target']} if conn_info.get('decimal_target') else {}
+        _start_replication(cur, logical_streams, slot, start_lsn, status_interval=STANDBY_STATUS_INTERVAL_SECONDS,
+                           wal_sender_timeout=STANDBY_WAL_SENDER_TIMEOUT_MS, **decimal_options)
+        streaming = True
+        LOGGER.info('Request wal streaming on standby from %s to the first boundary at or after replay position %s '
+                    '(slot %s)', int_to_lsn(start_lsn), int_to_lsn(progress.fence_lsn), slot)
+
+        received_timestamp = poll_timestamp = datetime.datetime.utcnow()
+        while not progress.stopped:
+            poll_duration = (datetime.datetime.utcnow() - received_timestamp).total_seconds()
+            if poll_duration > logical_poll_total_seconds:
+                LOGGER.info('Breaking - %i seconds of polling with no data', poll_duration)
+                break
+            if datetime.datetime.utcnow() >= start_run_timestamp + datetime.timedelta(seconds=max_run_seconds):
+                LOGGER.info('Breaking - reached max_run_seconds of %i', max_run_seconds)
+                break
+
+            state, received = _read_standby_message(cur, progress, logical_streams, state, time_extracted, conn_info)
+            if received:
+                received_timestamp = datetime.datetime.utcnow()
+
+            if not progress.stopped and datetime.datetime.utcnow() >= (
+                    poll_timestamp + datetime.timedelta(seconds=FEEDBACK_POLL_INTERVAL)):
+                feedback_lsn = progress.feedback_lsn(_read_target_acknowledged_lsn(
+                    state_file, logical_streams, progress.acknowledged_lsn))
+                if feedback_lsn is not None:
+                    LOGGER.info('Confirming write up to %s, flush to %s',
+                                int_to_lsn(feedback_lsn), int_to_lsn(feedback_lsn))
+                    cur.send_feedback(write_lsn=feedback_lsn, flush_lsn=feedback_lsn, force=True)
+                poll_timestamp = datetime.datetime.utcnow()
+
+        if progress.stopped:
+            LOGGER.info('Breaking - reached boundary %s at or after standby replay position %s',
+                        int_to_lsn(progress.boundary_lsn), int_to_lsn(progress.fence_lsn))
+        finished = True
+    finally:
+        try:
+            if streaming:
+                state = _write_standby_final_state(state, logical_streams, progress.boundary_lsn, saved_lsns)
+            # A run capped before the fence still acknowledges its last commit once the target saves it.
+            if final_feedback is not None and finished and progress.boundary_lsn is not None:
+                final_feedback.retain(conn, cur, conn_info, logical_streams, progress.boundary_lsn, slot,
+                                      send_status=False)
                 retained = True
         finally:
             if not retained:

@@ -1,3 +1,17 @@
+0.104.0 (2026-12-07)
+--------------------
+
+- Add the opt-in tap-postgres setting `logical_replication_on_standby` (default `false`). It runs FastSync, slot operations and LOG_BASED streaming on `host` when `host` is a PostgreSQL 16 or later physical standby and the target is native Snowflake. See [standby replication](docs/connectors/taps/postgres.rst#logical-replication-from-a-standby).
+- Create the tap's own slot on the standby before the first FastSync bookmark, and save each table's standby replay position as its bookmark. Slot creation waits up to ten minutes for the primary.
+- Stop each Singer run at the first commit at or after the standby replay position sampled at startup, or once the standby has decoded past it. Acknowledge the slot only up to saved target state, including the last commit of a run capped by `max_run_seconds`.
+- Require stable primary keys and a delete identity on the key for standby LOG_BASED tables. An update that changes a key leaves the old row in Snowflake.
+- Refuse, before copying or streaming, a promoted or pre-16 host and a missing, foreign, synchronized, active, invalidated or ahead slot.
+- Refuse `reset_state` and partial sync of LOG_BASED tables on a standby tap. An unfiltered `fast_sync` checks the standby, keyed tables and slot before it clears bookmarks.
+- Refuse `import_config` while a standby tap runs, or when it changes the tap's `host`, `port`, `dbname` or `logical_replication_on_standby` while LOG_BASED state exists. Removing a standby tap drops only its own inactive slot.
+- Turn off `wal_sender_timeout` on standby replication sessions. A connection lost without a TCP close keeps the slot in use until TCP keepalives end it.
+- Read the catalog and state of `run_tap` only after taking the tap lock. Standby taps also reload their configuration under that lock, which `import_config` holds while it rewrites them.
+- Keep primary-backed taps on their current replication behaviour. No YAML or state migration is required.
+
 0.103.5 (2026-12-03)
 --------------------
 

@@ -397,6 +397,49 @@ class TestFastSyncTapPostgres(TestCase):
         )
         connection.close.assert_called_once_with()
 
+    def test_standby_bookmark_reads_replay_lsn_on_copy_connection_without_creating_a_slot(self):
+        """Workers bookmark the standby replay position after the route prepared the slot once."""
+        self.postgres.connection_config['logical_replication_on_standby'] = True
+        replay = [{'in_recovery': True, 'replay_lsn': '0/2A', 'slot_exists': True}]
+
+        with patch.object(self.postgres, 'get_connection') as get_connection, \
+                patch.object(self.postgres, 'query', return_value=replay) as query:
+            bookmark = self.postgres.fetch_current_log_pos()
+
+        self.assertEqual({'lsn': 42, 'version': 1}, bookmark)
+        get_connection.assert_not_called()
+        self.assertIn('pg_last_wal_replay_lsn()', query.call_args.args[0])
+        self.assertEqual(('pipelinewise_test_database_test_tap',), query.call_args.args[1])
+
+    def test_prepare_standby_replication_creates_or_refuses_the_tap_slot_before_bookmarks(self):
+        """The standby, keyed tables and exact slot are checked once before FastSync workers start."""
+        slot = ('my_db', 'wal2json', 'logical', False, False, 'reserved', False, False, '0/64', False)
+        cases = {
+            'creates_missing_slot': ([(True, 160004), (True,), None], None, None),
+            'refuses_missing_slot_with_saved_state': ([(True, 160004), (True,), None], 100, 'is missing'),
+            'refuses_ahead_slot': ([(True, 160004), (True,), slot], 50, 'after the earliest saved'),
+            'refuses_unkeyed_table': ([(True, 160004), (False,)], None, 'need a primary key'),
+            'refuses_promoted_host': ([(False, 160004)], None, 'not in recovery'),
+        }
+        for name, (rows, earliest_lsn, error) in cases.items():
+            with self.subTest(name=name):
+                connection = MagicMock()
+                cursor = connection.cursor.return_value.__enter__.return_value
+                cursor.fetchone.side_effect = rows
+                creds = {'dbname': 'my_db', 'tap_id': 'my_tap', 'logical_replication_on_standby': True}
+                with patch.object(FastSyncTapPostgres, 'get_connection', return_value=connection):
+                    if error:
+                        with self.assertRaisesRegex(tap_postgres.StandbyReplicationError, error):
+                            FastSyncTapPostgres.prepare_standby_replication(creds, ['public.orders'], earliest_lsn)
+                    else:
+                        FastSyncTapPostgres.prepare_standby_replication(creds, ['public.orders'], earliest_lsn)
+                created = call('SELECT * FROM pg_create_logical_replication_slot(%s, %s)',
+                               ('pipelinewise_my_db_my_tap', 'wal2json'))
+                self.assertEqual(error is None, created in cursor.execute.call_args_list)
+                if error is None:
+                    self.assertIn(call('SET statement_timeout = %s', (600000,)), cursor.execute.call_args_list)
+                connection.close.assert_called_once_with()
+
     def test_reset_slot_name_length_boundary(self):
         """Reset accepts boundary names and hashes longer names before creating the slot."""
         slot_prefix = utils.generate_replication_slot_name('my_db') + '_'

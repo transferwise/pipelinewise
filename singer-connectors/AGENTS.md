@@ -96,6 +96,10 @@ plaintext-upload and encryption-exclusion recipe is in
   YugabyteDB saves per-tablet checkpoints. Keep both coordinators and the core
   route aligned; see the
   [YugabyteDB design record](tap-yugabyte/FINAL_FEEDBACK.md).
+- The [PostgreSQL standby logical replication record](tap-postgres/STANDBY_LOGICAL_REPLICATION.md)
+  defines the opt-in contract, its slot and acknowledgement rules, and the
+  remaining regression gates. Keep the standby loop's feedback at or behind
+  saved state; psycopg2 keepalive handling can otherwise advance the slot.
 - MySQL binlog checkpoints must retain transaction/table-map boundaries and
   each stream's acknowledged history. Preserve complete GTID sets and replay
   fences; only new complete-history captures may set `gtid_complete: true`.

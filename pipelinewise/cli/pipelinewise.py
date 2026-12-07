@@ -42,7 +42,7 @@ from .errors import (
     PartialSyncNotSupportedTypeException, PreRunChecksException
 )
 
-from pipelinewise.fastsync.commons.tap_postgres import FastSyncTapPostgres
+from pipelinewise.fastsync.commons.tap_postgres import FastSyncTapPostgres, StandbyReplicationError
 from pipelinewise.fastsync.commons.tap_yugabyte import FastSyncTapYugabyte
 from pipelinewise.fastsync.commons import utils as fastsync_utils
 from pipelinewise.cli.multiprocess import Process
@@ -1334,6 +1334,25 @@ class PipelineWise:
                     replication are not using the singer components because
                     they are too slow to sync large tables.
         """
+        try:
+            with pidfile.PIDFile(self.tap['files']['pidfile']):
+                self._reload_standby_tap_under_lock()
+                self._run_tap_locked()
+        except pidfile.AlreadyRunningError:
+            self.logger.error('Another instance of the tap is already running.')
+            sys.exit(1)
+
+    def _reload_standby_tap_under_lock(self) -> None:
+        """Re-read a standby tap's imported config, which import_config rewrites only under the same tap lock."""
+        if not self._uses_standby():
+            return
+        self._remove_rendered_connector_configs()
+        self._rendered_connector_configs = {}
+        self.target = self.get_target(self.target['id'])
+        self.tap = self.get_tap(self.target['id'], self.tap['id'])
+
+    def _run_tap_locked(self):
+        """Run FastSync and Singer for the tap while the caller holds its lock."""
         tap_id = self.tap['id']
         tap_type = self.tap['type']
         target_id = self.target['id']
@@ -1401,84 +1420,80 @@ class PipelineWise:
         utils.create_backup_of_the_file(tap_state)
         start_time = datetime.now()
         try:
-            with pidfile.PIDFile(self.tap['files']['pidfile']):
-                # A saved catalog already makes tap-mysql read FLOAT exactly; do not wait for a new discovery.
-                self._round_mysql_float_conditions(self.tap)
+            # A saved catalog already makes tap-mysql read FLOAT exactly; do not wait for a new discovery.
+            self._round_mysql_float_conditions(self.tap)
 
-                target_params = TargetParams(
-                    target_id=target_id,
-                    type=target_type,
-                    bin=self.target_bin,
-                    python_bin=self.target_python_bin,
-                    config=cons_target_config,
+            target_params = TargetParams(
+                target_id=target_id,
+                type=target_type,
+                bin=self.target_bin,
+                python_bin=self.target_python_bin,
+                config=cons_target_config,
+            )
+
+            transform_params = TransformParams(
+                bin=self.transform_field_bin,
+                python_bin=self.transform_field_python_bin,
+                config=tap_transformation,
+                tap_id=tap_id,
+                target_id=target_id,
+            )
+
+            self._convert_native_tables_to_iceberg(fastsync_stream_ids + singer_stream_ids)
+
+            # Run fastsync for FULL_TABLE replication method
+            if len(fastsync_stream_ids) > 0:
+                self.logger.info(
+                    'Table(s) selected to sync by fastsync/partialsync: %s', fastsync_stream_ids
+                )
+                self.do_sync_tables(fastsync_stream_ids)
+
+                # Finding out which partial syn tables are not synced yet for not running singer for them
+                try:
+                    with open(tap_state, 'r', encoding='utf8') as state_file:
+                        state_dict = json.load(state_file)
+                except Exception:
+                    state_dict = {}
+                stored_bookmarks = state_dict.get('bookmarks', {})
+                stored_bookmarks_keys = set(stored_bookmarks.keys())
+                not_partial_syned_tables = set(singer_stream_ids).difference(stored_bookmarks_keys)
+
+            else:
+                self.logger.info(
+                    'No table available that needs to be sync by fastsync'
                 )
 
-                transform_params = TransformParams(
-                    bin=self.transform_field_bin,
-                    python_bin=self.transform_field_python_bin,
-                    config=tap_transformation,
+            # Run singer tap for INCREMENTAL and LOG_BASED replication methods
+            if len(singer_stream_ids) > 0:
+                self.logger.info(
+                    'Table(s) selected to sync by singer: %s', singer_stream_ids
+                )
+                self.tap_run_log_file = os.path.join(
+                    log_dir, f'{target_id}-{tap_id}-{current_time}.singer.log'
+                )
+                tap_params = TapParams(
                     tap_id=tap_id,
-                    target_id=target_id,
+                    type=tap_type,
+                    bin=self.tap_bin,
+                    python_bin=self.tap_python_bin,
+                    config=tap_config,
+                    properties=tap_properties_singer,
+                    state=tap_state,
                 )
 
-                self._convert_native_tables_to_iceberg(fastsync_stream_ids + singer_stream_ids)
+                self._remove_not_partial_synced_tables_from_properties(tap_params, not_partial_syned_tables)
 
-                # Run fastsync for FULL_TABLE replication method
-                if len(fastsync_stream_ids) > 0:
-                    self.logger.info(
-                        'Table(s) selected to sync by fastsync/partialsync: %s', fastsync_stream_ids
-                    )
-                    self.do_sync_tables(fastsync_stream_ids)
+                self.run_tap_singer(
+                    tap=tap_params,
+                    target=target_params,
+                    transform=transform_params,
+                    stream_buffer_size=stream_buffer_size,
+                )
+            else:
+                self.logger.info(
+                    'No table available that needs to be sync by singer'
+                )
 
-                    # Finding out which partial syn tables are not synced yet for not running singer for them
-                    try:
-                        with open(tap_state, 'r', encoding='utf8') as state_file:
-                            state_dict = json.load(state_file)
-                    except Exception:
-                        state_dict = {}
-                    stored_bookmarks = state_dict.get('bookmarks', {})
-                    stored_bookmarks_keys = set(stored_bookmarks.keys())
-                    not_partial_syned_tables = set(singer_stream_ids).difference(stored_bookmarks_keys)
-
-                else:
-                    self.logger.info(
-                        'No table available that needs to be sync by fastsync'
-                    )
-
-                # Run singer tap for INCREMENTAL and LOG_BASED replication methods
-                if len(singer_stream_ids) > 0:
-                    self.logger.info(
-                        'Table(s) selected to sync by singer: %s', singer_stream_ids
-                    )
-                    self.tap_run_log_file = os.path.join(
-                        log_dir, f'{target_id}-{tap_id}-{current_time}.singer.log'
-                    )
-                    tap_params = TapParams(
-                        tap_id=tap_id,
-                        type=tap_type,
-                        bin=self.tap_bin,
-                        python_bin=self.tap_python_bin,
-                        config=tap_config,
-                        properties=tap_properties_singer,
-                        state=tap_state,
-                    )
-
-                    self._remove_not_partial_synced_tables_from_properties(tap_params, not_partial_syned_tables)
-
-                    self.run_tap_singer(
-                        tap=tap_params,
-                        target=target_params,
-                        transform=transform_params,
-                        stream_buffer_size=stream_buffer_size,
-                    )
-                else:
-                    self.logger.info(
-                        'No table available that needs to be sync by singer'
-                    )
-
-        except pidfile.AlreadyRunningError:
-            self.logger.error('Another instance of the tap is already running.')
-            sys.exit(1)
         # Delete temp files if there is any
         except commands.RunCommandException as exc:
             self.logger.exception(exc)
@@ -1606,6 +1621,7 @@ class PipelineWise:
         self.force_fast_sync = self.args.force
         try:
             with pidfile.PIDFile(self.tap['files']['pidfile']):
+                self._reload_standby_tap_under_lock()
                 self._round_mysql_float_conditions(self.tap)
                 self.do_sync_tables(
                     reset_source_slot=self._should_reset_source_slot_for_fast_sync()
@@ -2008,6 +2024,13 @@ class PipelineWise:
 
         fastsync_utils.check_config(tap_config, route.REQUIRED_CONFIG_KEYS['tap'])
         fastsync_utils.check_config(target_config, route.REQUIRED_CONFIG_KEYS['target'])
+        if is_postgres and FastSyncTapPostgres.logical_replication_on_standby(tap_config):
+            log_based = set(self._get_sync_tables_setting_from_selection_file(None, self.LOG_BASED)['full_sync'])
+            try:
+                FastSyncTapPostgres.validate_standby_tables(
+                    tap_config, sorted(log_based & set(selected_tables['full_sync'])))
+            except StandbyReplicationError as exc:
+                raise PreRunChecksException(f'{exc} No source or state changes were made.') from exc
         if tap_type == ConnectorType.TAP_YUGABYTE.value and target_type == ConnectorType.TARGET_POSTGRES.value:
             try:
                 route.check_replica_identity(tap_config, properties, selected_tables['full_sync'])
@@ -2303,6 +2326,73 @@ class PipelineWise:
         if '*' in selected_taps_id:
             selected_taps_id = ['*']
         data_diff_definitions = config.get_data_diff_definitions(selected_taps_id)
+        with self._lock_standby_taps_for_import(config, selected_taps_id, old_config):
+            self._import_saved_config(config, selected_taps_id, old_config, data_diff_definitions)
+
+    def _lock_standby_taps_for_import(self, config: Config, selected_taps_id: List[str], old_config: Dict) -> ExitStack:
+        """Lock imported standby taps and refuse endpoint changes or slot removals that would break their history.
+
+        A run reads its config, catalog and state under the same lock. The caller holds the returned locks until
+        import and cleanup finish.
+        """
+        new_taps = {
+            (target_id, tap['id']): tap for target_id, target in config.targets.items() for tap in target['taps']
+        }
+        locks = ExitStack()
+        try:
+            for target in old_config.get('targets', []):
+                for old_tap in target.get('taps', []):
+                    new_tap = new_taps.get((target['id'], old_tap['id']))
+                    if old_tap.get('type') != ConnectorType.TAP_POSTGRES.value or (
+                        new_tap is not None and selected_taps_id != ['*'] and old_tap['id'] not in selected_taps_id
+                    ):
+                        continue
+                    files = Config.get_connector_files(self.get_tap_dir(target['id'], old_tap['id']))
+                    new_connection = (new_tap or {}).get('db_conn') or {}
+                    # Render only standby configs: an ordinary tap may reference a retired environment variable.
+                    if not (FastSyncTapPostgres.logical_replication_on_standby(utils.load_json(files['config']) or {})
+                            or FastSyncTapPostgres.logical_replication_on_standby(new_connection)):
+                        continue
+                    files = self._with_rendered_config(files)
+                    old_connection = utils.load_json(files['config']) or {}
+                    try:
+                        locks.enter_context(pidfile.PIDFile(files['pidfile']))
+                    except pidfile.AlreadyRunningError as exc:
+                        raise InvalidConfigException(
+                            f'Tap "{old_tap["id"]}" uses {Config.STANDBY_SETTING} and is running. Stop it, then '
+                            'rerun import_config. No configuration was changed.'
+                        ) from exc
+                    if new_tap is None:
+                        if FastSyncTapPostgres.logical_replication_on_standby(old_connection):
+                            FastSyncTapPostgres.check_standby_slot_retirement(old_connection)
+                    else:
+                        self._refuse_standby_endpoint_change(old_tap['id'], old_connection, new_connection, files)
+        except BaseException:
+            locks.close()
+            raise
+        return locks
+
+    @staticmethod
+    def _refuse_standby_endpoint_change(tap_id: str, old_connection: Dict, new_connection: Dict, files: Dict) -> None:
+        """Saved LSNs and the slot exist on one standby database; another endpoint cannot continue them."""
+        def endpoint(connection):
+            return (connection.get('host'), str(connection.get('port')), connection.get('dbname'),
+                    FastSyncTapPostgres.logical_replication_on_standby(connection))
+
+        if endpoint(old_connection) == endpoint(new_connection):
+            return
+        bookmarks = (utils.load_json(files['state']) or {}).get('bookmarks') or {}
+        if any(isinstance(bookmark, dict) and 'lsn' in bookmark for bookmark in bookmarks.values()):
+            raise InvalidConfigException(
+                f'Tap "{tap_id}" has saved LOG_BASED state, so its host, port, dbname and {Config.STANDBY_SETTING} '
+                'cannot change: the saved positions belong to the current slot. Stop the tap, retire its slot, '
+                'remove the LOG_BASED bookmarks from its state, then import and let FastSync reload the tables. '
+                'No configuration was changed.'
+            )
+
+    def _import_saved_config(self, config: Config, selected_taps_id: List[str], old_config: Dict,
+                             data_diff_definitions) -> None:
+        """Save generated config, discover selected taps, clean up removed ones and sync data-diff definitions."""
         config.save(selected_taps_id)
 
         # Activating tap stream selections
@@ -2782,6 +2872,8 @@ class PipelineWise:
         """
         try:
             with pidfile.PIDFile(self.tap['files']['pidfile']):
+                self._reload_standby_tap_under_lock()
+                self._refuse_standby_log_based_partial_sync()
                 # Keep the recovery identity's transformation fingerprint the same as run_tap and fast_sync use.
                 self._round_mysql_float_conditions(self.tap)
 
@@ -2923,8 +3015,30 @@ class PipelineWise:
             if cons_target_config:
                 utils.silentremove(cons_target_config)
 
+    def _uses_standby(self) -> bool:
+        return self.tap.get('type') == ConnectorType.TAP_POSTGRES.value and (
+            FastSyncTapPostgres.logical_replication_on_standby(utils.load_json(self.tap['files']['config']) or {})
+        )
+
+    def _refuse_standby_log_based_partial_sync(self) -> None:
+        """A standby CDC bookmark is valid only after a full keyed copy; a filtered range cannot start one."""
+        if not self._uses_standby() or self.args.table == '*':
+            return
+        selected = self._get_sync_tables_setting_from_selection_file(None, self.LOG_BASED)
+        log_based = set(selected['full_sync']) | set(selected['partial_sync'])
+        requested = {table.strip().strip('"') for table in self.args.table.split(',')}
+        if log_based & requested:
+            self.logger.error('Tap %s uses %s; LOG_BASED tables %s must start with a full fast_sync copy.',
+                              self.tap['id'], Config.STANDBY_SETTING, ', '.join(sorted(log_based & requested)))
+            raise SystemExit(1)
+
     def reset_state(self):
         """Reset state file"""
+        if self._uses_standby():
+            # Rewinding saved LSNs cannot rewind the slot; refuse before changing state.
+            self.logger.error('reset_state is not available for taps with %s. Use an unfiltered fast_sync to resync.',
+                              Config.STANDBY_SETTING)
+            raise SystemExit(1)
         if self.tap.get('type') == 'tap-postgres':
             state_items_to_update = [('lsn', 1), ]
         elif self.tap.get('type') == 'tap-mysql':
@@ -3459,6 +3573,10 @@ TAP RUN SUMMARY
             tap_config = utils.load_json(Config.get_connector_config_file(
                 self.get_tap_dir(target_id, tap_id)
             ))
+            if tap_config and FastSyncTapPostgres.logical_replication_on_standby(tap_config):
+                # Drop with the same rendered connection that import checked before writing config.
+                tap_config = utils.load_json(self._with_rendered_config(
+                    Config.get_connector_files(self.get_tap_dir(target_id, tap_id)))['config'])
             if tap_config:
                 if tap_type == 'tap-postgres':
                     FastSyncTapPostgres.drop_slot(

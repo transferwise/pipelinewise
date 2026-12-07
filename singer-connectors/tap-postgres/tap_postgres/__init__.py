@@ -223,14 +223,18 @@ def sync_logical_streams(conn_config, logical_streams, state, end_lsn, state_fil
         state = new_state
 
         feedback_options = {'final_feedback': final_feedback} if final_feedback is not None else {}
-        state = logical_replication.sync_tables(
-            conn_config,
-            logical_streams,
-            state,
-            end_lsn,
-            state_file,
-            **feedback_options,
-        )
+        if conn_config.get('logical_replication_on_standby'):
+            state = logical_replication.sync_tables_on_standby(
+                conn_config, logical_streams, state, state_file, **feedback_options)
+        else:
+            state = logical_replication.sync_tables(
+                conn_config,
+                logical_streams,
+                state,
+                end_lsn,
+                state_file,
+                **feedback_options,
+            )
 
     return state
 
@@ -293,7 +297,8 @@ def do_sync(conn_config, catalog, default_replication_method, state, state_file=
     streams = list(filter(is_selected_via_metadata, catalog['streams']))
     streams.sort(key=lambda s: s['tap_stream_id'])
     LOGGER.info("Selected streams: %s ", [s['tap_stream_id'] for s in streams])
-    if any_logical_streams(streams, default_replication_method):
+    on_standby = conn_config.get('logical_replication_on_standby', False)
+    if any_logical_streams(streams, default_replication_method) and not on_standby:
         # Use of logical replication requires fetching an lsn
         end_lsn = logical_replication.fetch_current_lsn(conn_config)
         LOGGER.debug("end_lsn = %s ", end_lsn)
@@ -304,6 +309,12 @@ def do_sync(conn_config, catalog, default_replication_method, state, state_file=
 
     sync_method_lookup, traditional_streams, logical_streams = \
         sync_method_for_streams(streams, state, default_replication_method)
+    bootstraps = sorted(stream_id for stream_id, method in sync_method_lookup.items()
+                        if method in {'logical_initial', 'logical_initial_interrupted'})
+    if on_standby and bootstraps:
+        # FastSync creates the standby slot before its first bookmark; a Singer full table has no such slot.
+        raise RuntimeError(f'LOG_BASED streams {", ".join(bootstraps)} have no saved LSN. On a standby they must '
+                           'start with FastSync to Snowflake, which creates the slot before the first bookmark.')
 
     if currently_syncing:
         LOGGER.debug("Found currently_syncing: %s", currently_syncing)
@@ -434,10 +445,15 @@ def main_impl():
         'break_at_end_lsn': args.config.get('break_at_end_lsn', True),
         'logical_poll_total_seconds': float(args.config.get('logical_poll_total_seconds', 0)),
         'use_secondary': args.config.get('use_secondary', False),
+        'logical_replication_on_standby': args.config.get('logical_replication_on_standby') is True,
         'limit': int(limit) if limit else None
     }
     if args.config.get('decimal_target'):
         conn_config['decimal_target'] = args.config['decimal_target']
+    if conn_config['logical_replication_on_standby'] and (
+            conn_config['use_secondary'] or conn_config['break_at_end_lsn'] is not True):
+        raise ValueError("'logical_replication_on_standby' requires 'break_at_end_lsn' and cannot be combined "
+                         "with 'use_secondary'.")
 
     if conn_config['use_secondary']:
         try:

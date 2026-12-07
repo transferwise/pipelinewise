@@ -9,6 +9,7 @@ import json
 from typing import Dict, List, Union
 
 from pipelinewise.data_diff.config import extract_check_definitions
+from pipelinewise.fastsync.commons import utils as fastsync_utils
 from pipelinewise.fastsync.commons.source_transformations import (
     UnsupportedSourceTransformation,
     validate_bookmark_column,
@@ -34,6 +35,11 @@ class Config:
         'target_table_format',
     }
     NATIVE_TO_ICEBERG_CONVERSION = 'native_to_iceberg_conversion'
+    STANDBY_SETTING = 'logical_replication_on_standby'
+    # FastSync, slot operations and streaming all use host on the standby route.
+    STANDBY_CONFLICTING_KEYS = (
+        'replica_host', 'replica_port', 'replica_user', 'replica_password', 'secondary_host', 'secondary_port',
+    )
 
     def __init__(self, config_dir):
         """
@@ -136,6 +142,7 @@ class Config:
             cls.validate_source_transformations(tap_data, targets[target_id])
             cls.validate_yugabyte_log_based_port(tap_data)
             cls.validate_yugabyte_route(tap_data, targets[target_id])
+            cls.validate_logical_replication_on_standby(tap_data, targets[target_id])
 
             # Add generated extra keys that not available in the YAML
             tap_data['files'] = config.get_connector_files(
@@ -144,6 +151,8 @@ class Config:
 
             # Add tap to list
             taps[tap_id] = tap_data
+
+        cls.validate_standby_slot_names(taps)
 
         # Link taps to targets
         for target_key, target in targets.items():
@@ -473,6 +482,64 @@ class Config:
                 f'connections on port {cls.YUGABYTE_REPLICATION_PORT}. Connect on port '
                 f'{cls.YUGABYTE_REPLICATION_PORT}, or use FULL_TABLE or INCREMENTAL for these tables.'
             )
+
+    @classmethod
+    def validate_logical_replication_on_standby(cls, tap: Dict, target: Dict) -> None:
+        """Keep the standby opt-in on the PostgreSQL-to-native-Snowflake route its slot and checkpoint rules cover."""
+        connection = tap.get('db_conn') or {}
+        if connection.get(cls.STANDBY_SETTING) is not True:
+            return
+        prefix = f'Tap "{tap.get("id")}" sets {cls.STANDBY_SETTING}'
+        if tap.get('type') != 'tap-postgres':
+            raise InvalidConfigException(f'{prefix}, which only tap-postgres supports.')
+        if target['type'] != 'target-snowflake' or tap.get('target_table_format') == cls.TABLE_FORMAT_ICEBERG:
+            raise InvalidConfigException(f'{prefix}, which requires a native Snowflake target.')
+        conflicting = [key for key in cls.STANDBY_CONFLICTING_KEYS if key in connection]
+        if connection.get('use_secondary'):
+            conflicting.append('use_secondary')
+        if conflicting:
+            raise InvalidConfigException(
+                f'{prefix}. Remove {", ".join(conflicting)}: FastSync, slot operations and streaming all use host.'
+            )
+        if connection.get('break_at_end_lsn', True) is not True:
+            raise InvalidConfigException(f'{prefix}, which requires break_at_end_lsn: true.')
+        if tap.get('primary_key_required', True) is not True:
+            raise InvalidConfigException(f'{prefix}, which requires primary keys on LOG_BASED tables.')
+        default_replication_method = utils.get_tap_default_replication_method(tap)
+        ranged_tables = [
+            f'{schema.get("source_schema")}.{table.get("table_name")}'
+            for schema in tap.get('schemas', [])
+            for table in schema.get('tables', [])
+            if table.get('replication_method', default_replication_method) == 'LOG_BASED'
+            and table.get('sync_start_from')
+        ]
+        if ranged_tables:
+            raise InvalidConfigException(
+                f'{prefix}. LOG_BASED tables {", ".join(ranged_tables)} must start with a full FastSync copy; '
+                'remove sync_start_from.'
+            )
+
+    @classmethod
+    def validate_standby_slot_names(cls, taps: Dict[str, Dict]) -> None:
+        """Reject a standby tap whose reserved slot name another PostgreSQL-protocol tap may also use."""
+        for tap_id, tap in taps.items():
+            connection = tap.get('db_conn') or {}
+            if tap.get('type') != 'tap-postgres' or connection.get(cls.STANDBY_SETTING) is not True:
+                continue
+            slot_name = fastsync_utils.generate_replication_slot_name(connection.get('dbname'), tap_id)
+            for other_id, other in taps.items():
+                if other_id == tap_id or other.get('type') not in ('tap-postgres', 'tap-yugabyte'):
+                    continue
+                other_dbname = (other.get('db_conn') or {}).get('dbname')
+                if slot_name in (
+                    fastsync_utils.generate_replication_slot_name(other_dbname),
+                    fastsync_utils.generate_replication_slot_name(other_dbname, other_id),
+                    fastsync_utils.generate_replication_slot_name(other_dbname, other_id, limit_len_63=False),
+                ):
+                    raise InvalidConfigException(
+                        f'Taps "{tap_id}" and "{other_id}" can use the same replication slot "{slot_name}". '
+                        f'{cls.STANDBY_SETTING} requires a slot name no other tap can use; rename one tap.'
+                    )
 
     @classmethod
     def validate_source_transformations(cls, tap: Dict, target: Dict) -> None:

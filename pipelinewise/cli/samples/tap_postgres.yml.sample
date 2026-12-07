@@ -31,6 +31,10 @@ db_conn:
   #break_at_end_lsn:                   # Optional: Stop running the tap if the newly received lsn
                                        #           is after the max lsn that was detected when the tap started
                                        #           Default: true
+  #logical_replication_on_standby: false  # Optional: Run FastSync, slot operations and LOG_BASED streaming
+                                       #           on host, a PostgreSQL 16+ physical standby.
+                                       #           Requires a native Snowflake target.
+                                       #           Default: false
   #ssl: "true"                         # Optional: Using SSL via postgres sslmode 'require' option.
                                        #           If the server does not accept SSL connections or the client
                                        #           certificate is not recognized the connection will fail
