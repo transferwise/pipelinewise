@@ -16,7 +16,7 @@ permissions:
 jobs:
   build:
     name: ${{ matrix.name }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
@@ -24,8 +24,18 @@ jobs:
           - name: main
             dockerfile: Dockerfile
             build_args: connectors=all
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          # Released for arm64 too, so tap pods can run on arm64 nodes; built natively here.
+          - name: main-arm64
+            dockerfile: Dockerfile
+            build_args: connectors=all
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
           - name: barebone
             dockerfile: Dockerfile.barebone
+            platform: linux/amd64
+            runner: ubuntu-24.04
 
     steps:
       - name: Checkout repository
@@ -40,10 +50,10 @@ jobs:
           context: .
           file: ${{ matrix.dockerfile }}
           build-args: ${{ matrix.build_args }}
-          platforms: linux/amd64
+          platforms: ${{ matrix.platform }}
           load: true
           push: false
           tags: pipelinewise-ci:${{ matrix.name }}
 
       - name: Check ${{ matrix.name }} image
-        run: docker run --rm --platform linux/amd64 pipelinewise-ci:${{ matrix.name }} --version
+        run: docker run --rm --platform ${{ matrix.platform }} pipelinewise-ci:${{ matrix.name }} --version

@@ -1,3 +1,12 @@
+0.103.6 (2026-12-11)
+--------------------
+
+- Publish the `transferwiseworkspace/pipelinewise` image for `linux/arm64` as well as `linux/amd64`, so it can run on Graviton (arm64) nodes. The barebone image stays `linux/amd64`.
+- On arm64 the image installs MongoDB's Ubuntu 24.04 arm64 database tools, because MongoDB publishes no Debian 13 arm64 package. All their dependencies are in Debian 13, whose glibc is newer.
+- tap-yugabyte and the `fastsync-yugabyte` venv build `psycopg2-yugabytedb` from source on Linux arm64, because `psycopg2-yugabytedb-binary` has no Linux arm64 wheel. The arm64 image installs `gcc`, `libc6-dev` and `libpq-dev` for that build, removes them afterwards, and keeps `libpq5`. amd64 and macOS keep the binary wheels.
+- PR CI builds the main image natively on an arm64 runner too.
+- The amd64 image is unchanged. No YAML or state migration is required.
+
 0.103.5 (2026-12-03)
 --------------------
 
