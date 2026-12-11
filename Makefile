@@ -167,8 +167,10 @@ fastsync-yugabyte: .check_gettext .pw_logo
 	@$(VENV_DIR)/fastsync-yugabyte/bin/python3 -m pip uninstall -y psycopg2-binary
 	@if [ "$$(uname -s)" = "Darwin" ]; then \
 		$(VENV_DIR)/fastsync-yugabyte/bin/python3 -m pip install --use-pep517 --force-reinstall --no-cache-dir psycopg2-yugabytedb-binary==2.9.3.5.post1; \
-	else \
+	elif [ "$$(uname -m)" = "x86_64" ]; then \
 		$(VENV_DIR)/fastsync-yugabyte/bin/python3 -m pip install --use-pep517 --force-reinstall --no-cache-dir psycopg2-yugabytedb-binary==2.9.3.5; \
+	else \
+		$(VENV_DIR)/fastsync-yugabyte/bin/python3 -m pip install --use-pep517 --force-reinstall --no-cache-dir psycopg2-yugabytedb==2.9.3.5; \
 	fi
 	@echo -e "$(RESET_COLOR)"
 	$(call print_execute_time,FastSync YugabyteDB)
