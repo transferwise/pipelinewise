@@ -29,7 +29,7 @@ setup(name="pipelinewise-target-snowflake",
           'cryptography==46.0.7',
           'inflection==0.5.1',
           'joblib==1.5.3',
-          'boto3==1.43.94',
+          'boto3==1.43.110',
       ],
       extras_require={
           "test": [
