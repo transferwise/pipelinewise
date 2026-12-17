@@ -11,6 +11,7 @@ import pytz
 import singer
 import tzlocal
 
+from collections.abc import Sequence
 from functools import wraps
 from typing import Dict, Set, Union, Optional, Any, Tuple
 from plpygis import Geometry
@@ -1200,9 +1201,10 @@ def _normalize_sql_query(raw_query: str | bytes) -> str:
         r"`(?:``|[^`])*`|\"(?:\"\"|[^\"])*\"|'(?:''|\\.|[^'\\])*'|/\*.*?\*/|--(?=\s)[^\r\n]*|\#[^\r\n]*|[\w$]+|[^\s]",
         query, flags=re.DOTALL,
     )
-    return ' '.join(re.sub(r'/\*(?:M)?!\d*\s*(.*?)\*/', r'\1', token, flags=re.DOTALL)
-                    for token in tokens if not token.startswith(('--', '#')) and (
-                        not token.startswith('/*') or re.match(r'/\*(?:M)?!', token)))
+    return ' '.join(
+        re.sub(r'/\*(?:M)?!\d*\s*(.*?)\*/', r'\1', token, flags=re.DOTALL) if token.startswith('/*') else token
+        for token in tokens if not token.startswith(('--', '#')) and (
+            not token.startswith('/*') or re.match(r'/\*(?:M)?!', token)))
 
 
 def _is_transaction_start_query(raw_query: str | bytes, normalized_query: str | None = None) -> bool:
@@ -1395,7 +1397,7 @@ def _install_table_metadata_cache(
     reader._table_metadata_selected = selected_tables
 
     @wraps(fetch_table_information)
-    def cached_table_information(schema: str, table: str) -> list[dict[str, Any]]:
+    def cached_table_information(schema: str, table: str) -> Sequence[dict[str, Any]]:
         key = (schema, table)
         allowed = getattr(reader, '_table_metadata_selected', None)
         if allowed is not None and key not in allowed:
@@ -1405,9 +1407,8 @@ def _install_table_metadata_cache(
         if cached is not None and table_id is not None and cached[0] == table_id:
             return cached[1]
         columns = fetch_table_information(schema, table)
-        if columns:
-            if table_id is not None:
-                cache[key] = (table_id, columns)
+        if columns and table_id is not None:
+            cache[key] = (table_id, columns)
         else:
             cache.pop(key, None)
         return columns

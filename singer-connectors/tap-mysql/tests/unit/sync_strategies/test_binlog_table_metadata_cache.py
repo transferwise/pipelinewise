@@ -903,8 +903,9 @@ def test_quoted_semicolon_schema_ddl_evicts_target_and_qualified_drop_preserves_
 
 def test_normalize_sql_preserves_escaped_single_quoted_strings_and_boundary_matches_start_transaction():
     normalized = binlog._normalize_sql_query(
-        r"ALTER TABLE `db1`.`orders` COMMENT 'it\'s; # not a comment -- still string'",
+        r"ALTER TABLE `db1`.`orders` COMMENT 'it\'s; /*!50000 literal */ # not a comment -- still string'",
     )
+    assert "'it\\'s; /*!50000 literal */ # not a comment -- still string'" in normalized
     assert binlog._split_sql_statements(normalized) == [normalized]
 
     tx_start, tx_open, last_boundary = binlog._observe_binlog_boundary(
