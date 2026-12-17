@@ -1097,7 +1097,7 @@ class _BinlogCheckpoint:
             self.in_transaction = isinstance(event, MariadbGtidEvent) and not self.standalone
             return
         starts_without_gtid = isinstance(event, TableMapEvent) or (
-            isinstance(event, QueryEvent) and event.query.strip().upper() == 'BEGIN')
+            isinstance(event, QueryEvent) and _is_transaction_start_query(event.query))
         if starts_without_gtid and self.pending is None:
             if self.use_gtid:
                 raise ValueError('GTID replication encountered a transaction without a GTID marker; '
@@ -1109,12 +1109,11 @@ class _BinlogCheckpoint:
 
         completed = isinstance(event, XidEvent)
         if isinstance(event, QueryEvent):
-            query = event.query.strip().upper()
-            if query == 'BEGIN':
+            if _is_transaction_start_query(event.query):
                 self.in_transaction = True
                 self.standalone = False
             else:
-                completed = query in {'COMMIT', 'ROLLBACK'} or not self.in_transaction
+                completed = _is_transaction_end_query(event.query) or not self.in_transaction
         elif self.standalone and isinstance(event, (WriteRowsEvent, UpdateRowsEvent, DeleteRowsEvent)):
             completed = bool(event.flags & 1)
 
@@ -1135,10 +1134,18 @@ class _BinlogCheckpoint:
 
 
 _REAL_BINLOG_STREAM_READER = BinLogStreamReader
-_TRANSACTION_CONTROL_WORDS = frozenset({'BEGIN', 'COMMIT', 'ROLLBACK'})
-_TRANSACTION_CONTROL_QUERY_RE = re.compile(
-    r'(?:BEGIN|COMMIT|ROLLBACK)(?:\s+WORK)?'
-    r'|(?:SAVEPOINT|RELEASE\s+SAVEPOINT|ROLLBACK(?:\s+WORK)?\s+TO(?:\s+SAVEPOINT)?)\s+[^;]+',
+_TRANSACTION_START_WORDS = frozenset({'BEGIN'})
+_TRANSACTION_END_WORDS = frozenset({'COMMIT', 'ROLLBACK'})
+_TRANSACTION_CONTROL_WORDS = _TRANSACTION_START_WORDS | _TRANSACTION_END_WORDS
+_TRANSACTION_START_RE = re.compile(
+    r'(?:BEGIN(?:\s+WORK)?'
+    r'|START\s+TRANSACTION(?:\s+(?:WITH\s+CONSISTENT\s+SNAPSHOT|READ\s+(?:WRITE|ONLY))'
+    r'(?:\s*,\s*(?:WITH\s+CONSISTENT\s+SNAPSHOT|READ\s+(?:WRITE|ONLY)))*)?)\s*;?',
+    re.IGNORECASE,
+)
+_TRANSACTION_END_RE = re.compile(r'(?:COMMIT|ROLLBACK)(?:\s+WORK)?\s*;?', re.IGNORECASE)
+_TRANSACTION_SAVEPOINT_RE = re.compile(
+    r'(?:SAVEPOINT|RELEASE\s+SAVEPOINT|ROLLBACK(?:\s+WORK)?\s+TO(?:\s+SAVEPOINT)?)\s+[^;]+\s*;?',
     re.IGNORECASE,
 )
 
@@ -1153,6 +1160,24 @@ def _normalize_sql_query(raw_query: str | bytes) -> str:
                         not token.startswith('/*') or re.match(r'/\*(?:M)?!', token)))
 
 
+def _is_transaction_start_query(raw_query: str | bytes) -> bool:
+    """Return whether a QueryEvent begins a transaction."""
+    query = raw_query.decode('utf-8', errors='replace') if isinstance(raw_query, bytes) else raw_query
+    stripped = query.strip()
+    if stripped.upper() in _TRANSACTION_START_WORDS:
+        return True
+    return bool(_TRANSACTION_START_RE.fullmatch(_normalize_sql_query(stripped).strip()))
+
+
+def _is_transaction_end_query(raw_query: str | bytes) -> bool:
+    """Return whether a QueryEvent ends a transaction via COMMIT or ROLLBACK."""
+    query = raw_query.decode('utf-8', errors='replace') if isinstance(raw_query, bytes) else raw_query
+    stripped = query.strip()
+    if stripped.upper() in _TRANSACTION_END_WORDS:
+        return True
+    return bool(_TRANSACTION_END_RE.fullmatch(_normalize_sql_query(stripped).strip()))
+
+
 def _is_transaction_control_query(raw_query: str | bytes) -> bool:
     """Return whether a binlog QueryEvent is pure transaction control rather than DDL."""
     query = raw_query.decode('utf-8', errors='replace') if isinstance(raw_query, bytes) else raw_query
@@ -1160,7 +1185,11 @@ def _is_transaction_control_query(raw_query: str | bytes) -> bool:
     if stripped.upper() in _TRANSACTION_CONTROL_WORDS:
         return True
     normalized = _normalize_sql_query(stripped).strip()
-    return bool(_TRANSACTION_CONTROL_QUERY_RE.fullmatch(normalized))
+    return bool(
+        _TRANSACTION_START_RE.fullmatch(normalized)
+        or _TRANSACTION_END_RE.fullmatch(normalized)
+        or _TRANSACTION_SAVEPOINT_RE.fullmatch(normalized)
+    )
 
 
 def _selected_binlog_tables(binlog_streams_map: dict[str, Any]) -> list[str] | None:
@@ -1171,6 +1200,16 @@ def _selected_binlog_tables(binlog_streams_map: dict[str, Any]) -> list[str] | N
         if entry.get('catalog_entry') is not None and entry['catalog_entry'].table
     })
     return tables or None
+
+
+def _selected_binlog_schemas(binlog_streams_map: dict[str, Any]) -> list[str] | None:
+    """Return sorted distinct schema names for selected LOG_BASED streams, if available."""
+    schemas = sorted({
+        common.get_database_name(entry['catalog_entry'])
+        for entry in binlog_streams_map.values()
+        if entry.get('catalog_entry') is not None and common.get_database_name(entry['catalog_entry'])
+    })
+    return schemas or None
 
 
 def _install_table_metadata_cache(reader: BinLogStreamReader) -> BinLogStreamReader:
@@ -1500,6 +1539,7 @@ def create_binlog_stream_reader(
         log_pos: Optional[int],
         gtid_pos: Optional[str],
         only_tables: list[str] | None = None,
+        only_schemas: list[str] | None = None,
 ) -> BinLogStreamReader:
     """
     Create an instance of BinlogStreamReader with the right config
@@ -1510,6 +1550,7 @@ def create_binlog_stream_reader(
         log_pos: binlog pos to start replication from (Optional if using gtid)
         gtid_pos: GTID pos to start replication from (Optional if using log_file & pos)
         only_tables: optional list of selected table names to decode from the binlog stream
+        only_schemas: optional list of selected schema names to decode from the binlog stream
 
     Returns: Instance of BinlogStreamReader
     """
@@ -1535,9 +1576,17 @@ def create_binlog_stream_reader(
         'filter_non_implemented_events': False,
     }
 
-    # only fetch events pertaining to the schemas in filter db.
+    # Restrict decoding to configured schemas and/or selected stream schemas and tables.
     if config.get('filter_dbs'):
-        kwargs['only_schemas'] = config['filter_dbs'].split(',')
+        configured_schemas = config['filter_dbs'].split(',')
+        if only_schemas:
+            selected_schema_set = set(only_schemas)
+            narrowed = [schema for schema in configured_schemas if schema in selected_schema_set]
+            kwargs['only_schemas'] = narrowed or configured_schemas
+        else:
+            kwargs['only_schemas'] = configured_schemas
+    elif only_schemas:
+        kwargs['only_schemas'] = list(only_schemas)
 
     if only_tables:
         kwargs['only_tables'] = list(only_tables)
@@ -1627,7 +1676,12 @@ def sync_binlog_stream(
 
     try:
         selected_tables = _selected_binlog_tables(binlog_streams_map)
-        reader_kwargs = {'only_tables': selected_tables} if selected_tables else {}
+        selected_schemas = _selected_binlog_schemas(binlog_streams_map)
+        reader_kwargs = {}
+        if selected_tables:
+            reader_kwargs['only_tables'] = selected_tables
+        if selected_schemas:
+            reader_kwargs['only_schemas'] = selected_schemas
         reader = create_binlog_stream_reader(runtime_config, log_file, log_pos, gtid, **reader_kwargs)
 
         if end_log_file is None:

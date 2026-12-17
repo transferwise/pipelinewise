@@ -116,6 +116,7 @@ def _make_reader(
     metadata_by_table: dict[tuple[str, str], list[dict[str, object]]],
     calls: list[tuple[str, str]],
     only_tables: list[str] | None = None,
+    only_schemas: list[str] | None = None,
 ):
     def fake_wrapper(**kwargs):
         if kwargs.get('db') == 'information_schema':
@@ -125,7 +126,7 @@ def _make_reader(
     config = {'engine': 'mariadb', 'use_gtid': False, 'server_id': 123}
     with patch.object(binlog, 'make_connection_wrapper', return_value=fake_wrapper):
         reader = binlog.create_binlog_stream_reader(
-            config, 'mysql-bin.000001', 4, None, only_tables=only_tables,
+            config, 'mysql-bin.000001', 4, None, only_tables=only_tables, only_schemas=only_schemas,
         )
     reader._stream_connection = _FakeStreamConnection(packets)
     reader._BinLogStreamReader__connected_stream = True
@@ -153,21 +154,24 @@ def test_binlog_rotation_reuses_cached_column_metadata_and_skips_unselected_tabl
     metadata_by_table = {
         ('db', 'orders'): [_column('id', 1)],
         ('db', 'other_table'): [_column('id', 1)],
+        ('other_db', 'orders'): [_column('id', 1)],
     }
     packets = [
         _table_map_packet(10, 'db', 'orders', 1, log_pos=100),
         _table_map_packet(11, 'db', 'other_table', 1, log_pos=150),
+        _table_map_packet(12, 'other_db', 'orders', 1, log_pos=175),
         _rotate_packet('mysql-bin.000002', 4, log_pos=200),
         # New table_id after rotation/restart for the same table.
         _table_map_packet(99, 'db', 'orders', 1, log_pos=300),
         _table_map_packet(100, 'db', 'other_table', 1, log_pos=350),
+        _table_map_packet(101, 'other_db', 'orders', 1, log_pos=375),
         _eof_packet(),
     ]
-    reader = _make_reader(packets, metadata_by_table, calls, only_tables=['orders'])
+    reader = _make_reader(packets, metadata_by_table, calls, only_tables=['orders'], only_schemas=['db'])
 
     events = list(reader)
 
-    assert len(events) == 3  # TableMap(10), Rotate, TableMap(99); unselected TableMaps filtered out
+    assert len(events) == 3  # TableMap(10), Rotate, TableMap(99); unselected tables and schemas filtered out
     assert 10 not in reader.table_map
     assert 99 in reader.table_map
     assert [col.name for col in reader.table_map[99].columns] == ['id']
@@ -208,19 +212,23 @@ def test_ddl_query_event_invalidates_cache_while_transaction_control_preserves_i
         ('db', 'orders'): [_column('id', 1)],
     }
     packets = [
+        _query_packet('START TRANSACTION WITH CONSISTENT SNAPSHOT;', log_pos=90),
         _table_map_packet(10, 'db', 'orders', 1, log_pos=100),
-        _query_packet('BEGIN', log_pos=120),
-        _query_packet('SAVEPOINT sp1', log_pos=140),
-        _query_packet('RELEASE SAVEPOINT sp1', log_pos=160),
-        _query_packet('ROLLBACK TO SAVEPOINT sp1', log_pos=180),
-        _query_packet('COMMIT /* app */', log_pos=200),
+        _query_packet('SAVEPOINT sp1', log_pos=120),
+        _query_packet('RELEASE SAVEPOINT sp1', log_pos=140),
+        _query_packet('ROLLBACK TO SAVEPOINT sp1', log_pos=160),
+        _query_packet('COMMIT /* app */', log_pos=180),
+        _query_packet('BEGIN WORK;', log_pos=190),
+        _query_packet('COMMIT;', log_pos=200),
         _rotate_packet('mysql-bin.000002', 4, log_pos=220),
         _table_map_packet(11, 'db', 'orders', 1, log_pos=240),
         _query_packet(ddl_query, log_pos=260),
-        _table_map_packet(12, 'db', 'orders', 2, log_pos=300),
+        _query_packet('BEGIN', log_pos=270),
+        _table_map_packet(12, 'db', 'orders', 2, log_pos=280),
+        _query_packet('COMMIT /* end */', log_pos=300),
         _eof_packet(),
     ]
-    reader = _make_reader(packets, metadata_by_table, calls, only_tables=['orders'])
+    reader = _make_reader(packets, metadata_by_table, calls, only_tables=['orders'], only_schemas=['db'])
 
     original_fetchone = reader.fetchone
 
@@ -242,6 +250,8 @@ def test_ddl_query_event_invalidates_cache_while_transaction_control_preserves_i
 
     assert [col.name for col in reader.table_map[12].columns] == ['id', 'extra']
     assert calls == [('db', 'orders'), ('db', 'orders')]
+    assert state['bookmarks']['db-orders']['log_file'] == 'mysql-bin.000002'
+    assert state['bookmarks']['db-orders']['log_pos'] == 300
 
 
 def test_empty_metadata_lookup_is_not_cached():
@@ -282,5 +292,5 @@ def test_sync_binlog_stream_passes_selected_tables_to_reader():
         binlog.sync_binlog_stream(None, config, streams, state)
 
     create_reader.assert_called_once_with(
-        config, 'mysql-bin.000001', 10, None, only_tables=['alpha', 'zeta'],
+        config, 'mysql-bin.000001', 10, None, only_tables=['alpha', 'zeta'], only_schemas=['db', 'other_db'],
     )
