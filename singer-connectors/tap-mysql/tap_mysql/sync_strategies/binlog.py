@@ -1143,7 +1143,10 @@ _TRANSACTION_START_RE = re.compile(
     r'(?:\s*,\s*(?:WITH\s+CONSISTENT\s+SNAPSHOT|READ\s+(?:WRITE|ONLY)))*)?)\s*;?',
     re.IGNORECASE,
 )
-_TRANSACTION_END_RE = re.compile(r'(?:COMMIT|ROLLBACK)(?:\s+WORK)?\s*;?', re.IGNORECASE)
+_TRANSACTION_END_RE = re.compile(
+    r'(?:COMMIT|ROLLBACK)(?:\s+WORK)?(?:\s+AND(?:\s+NO)?\s+CHAIN)?(?:\s+(?:NO\s+)?RELEASE)?\s*;?',
+    re.IGNORECASE,
+)
 _TRANSACTION_SAVEPOINT_RE = re.compile(
     r'(?:SAVEPOINT|RELEASE\s+SAVEPOINT|ROLLBACK(?:\s+WORK)?\s+TO(?:\s+SAVEPOINT)?)\s+[^;]+\s*;?',
     re.IGNORECASE,
@@ -1192,47 +1195,70 @@ def _is_transaction_control_query(raw_query: str | bytes) -> bool:
     )
 
 
-def _selected_binlog_tables(binlog_streams_map: dict[str, Any]) -> list[str] | None:
-    """Return sorted distinct table names for selected LOG_BASED streams, if available."""
-    tables = sorted({
-        entry['catalog_entry'].table
+# Placeholder returned to mysql-replication 0.46 for unselected (schema, table) pairs so
+# TableMapEvent still overwrites reader.table_map[table_id] and RowsEvent still preserves
+# transaction/standalone flags without querying information_schema.columns or decoding rows.
+# ORDINAL_POSITION=0 forces mysql-replication's built-in dropped-column placeholder per column
+# while keeping len(column_schemas) > 0 under fail_on_table_metadata_unavailable=True.
+_UNSELECTED_TABLE_METADATA = ({
+    'COLUMN_NAME': '__unselected_col_0__',
+    'COLLATION_NAME': None,
+    'CHARACTER_SET_NAME': None,
+    'COLUMN_COMMENT': None,
+    'COLUMN_TYPE': 'BLOB',
+    'COLUMN_KEY': '',
+    'ORDINAL_POSITION': 0,
+    'DATA_TYPE': 'BLOB',
+    'CHARACTER_OCTET_LENGTH': None,
+},)
+
+
+def _selected_binlog_table_pairs(binlog_streams_map: dict[str, Any]) -> frozenset[tuple[str, str]] | None:
+    """Return exact (schema, table) pairs for selected LOG_BASED streams, if available."""
+    pairs = frozenset(
+        (common.get_database_name(entry['catalog_entry']), entry['catalog_entry'].table)
         for entry in binlog_streams_map.values()
-        if entry.get('catalog_entry') is not None and entry['catalog_entry'].table
-    })
-    return tables or None
+        if (entry.get('catalog_entry') is not None
+            and common.get_database_name(entry['catalog_entry'])
+            and entry['catalog_entry'].table)
+    )
+    return pairs or None
 
 
-def _selected_binlog_schemas(binlog_streams_map: dict[str, Any]) -> list[str] | None:
-    """Return sorted distinct schema names for selected LOG_BASED streams, if available."""
-    schemas = sorted({
-        common.get_database_name(entry['catalog_entry'])
-        for entry in binlog_streams_map.values()
-        if entry.get('catalog_entry') is not None and common.get_database_name(entry['catalog_entry'])
-    })
-    return schemas or None
-
-
-def _install_table_metadata_cache(reader: BinLogStreamReader) -> BinLogStreamReader:
+def _install_table_metadata_cache(
+        reader: BinLogStreamReader,
+        selected_tables: frozenset[tuple[str, str]] | None = None,
+) -> BinLogStreamReader:
     """Cache information_schema.columns results by (schema, table) across binlog rotations.
 
-    mysql-replication 0.46 clears ``reader.table_map`` on every timestamped ROTATE_EVENT so a
-    server restart cannot reuse an in-memory ``table_id`` for another table. Keeping that
-    ``table_map`` reset intact while memoizing ``(schema, table)`` lookups avoids re-querying
-    ``information_schema.columns`` on every binlog file; non-transaction QueryEvents clear the
-    cache so mid-run DDL refreshes column metadata.
+    mysql-replication 0.46 clears ``reader.table_map`` on timestamped ROTATE_EVENTs so a server
+    restart cannot reuse an in-memory ``table_id`` for another table, and ignores zero-timestamp
+    file transitions. Keeping ``table_map`` resets intact (and clearing ``table_map`` on any
+    binlog file transition) while memoizing selected ``(schema, table)`` lookups and returning
+    a non-empty placeholder for unselected ``(schema, table)`` pairs avoids querying
+    ``information_schema.columns`` on every binlog file or for unselected tables, without hiding
+    table-map identity updates or standalone row-event boundaries. Non-transaction QueryEvents
+    clear the cache so mid-run DDL refreshes column metadata.
     """
     if (not isinstance(reader, _REAL_BINLOG_STREAM_READER)
             or not callable(getattr(type(reader), '_BinLogStreamReader__get_table_information', None))):
         return reader
+    existing_selected = getattr(reader, '_table_metadata_selected', None)
     fetch_table_information = reader._BinLogStreamReader__get_table_information
     if getattr(fetch_table_information, '_pipelinewise_table_metadata_cache', None) is not None:
+        if selected_tables is not None and existing_selected != selected_tables:
+            reader._table_metadata_selected = selected_tables
         return reader
 
     cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    reader._table_metadata_selected = selected_tables
 
     @wraps(fetch_table_information)
     def cached_table_information(schema: str, table: str) -> list[dict[str, Any]]:
         key = (schema, table)
+        allowed = getattr(reader, '_table_metadata_selected', None)
+        if allowed is not None and key not in allowed:
+            return _UNSELECTED_TABLE_METADATA
         cached = cache.get(key)
         if cached is not None:
             return cached
@@ -1247,6 +1273,23 @@ def _install_table_metadata_cache(reader: BinLogStreamReader) -> BinLogStreamRea
     ctl_connection = getattr(reader, '_ctl_connection', None)
     if ctl_connection is not None:
         ctl_connection._get_table_information = cached_table_information
+
+    original_fetchone = reader.fetchone
+
+    @wraps(original_fetchone)
+    def file_aware_fetchone():
+        previous_file = reader.log_file
+        event = original_fetchone()
+        # mysql-replication 0.46 retains table_map across zero-timestamp artificial ROTATE_EVENTs;
+        # a file transition after a server restart can reuse table_ids for different tables.
+        if previous_file is not None and reader.log_file != previous_file:
+            current_table = reader.table_map.get(event.table_id) if isinstance(event, TableMapEvent) else None
+            reader.table_map.clear()
+            if current_table is not None:
+                reader.table_map[event.table_id] = current_table
+        return event
+
+    reader.fetchone = file_aware_fetchone
     return reader
 
 
@@ -1538,8 +1581,6 @@ def create_binlog_stream_reader(
         log_file: Optional[str],
         log_pos: Optional[int],
         gtid_pos: Optional[str],
-        only_tables: list[str] | None = None,
-        only_schemas: list[str] | None = None,
 ) -> BinLogStreamReader:
     """
     Create an instance of BinlogStreamReader with the right config
@@ -1549,8 +1590,6 @@ def create_binlog_stream_reader(
         log_file: binlog file name to start replication from (Optional if using gtid)
         log_pos: binlog pos to start replication from (Optional if using gtid)
         gtid_pos: GTID pos to start replication from (Optional if using log_file & pos)
-        only_tables: optional list of selected table names to decode from the binlog stream
-        only_schemas: optional list of selected schema names to decode from the binlog stream
 
     Returns: Instance of BinlogStreamReader
     """
@@ -1576,20 +1615,9 @@ def create_binlog_stream_reader(
         'filter_non_implemented_events': False,
     }
 
-    # Restrict decoding to configured schemas and/or selected stream schemas and tables.
+    # only fetch events pertaining to the schemas in filter db.
     if config.get('filter_dbs'):
-        configured_schemas = config['filter_dbs'].split(',')
-        if only_schemas:
-            selected_schema_set = set(only_schemas)
-            narrowed = [schema for schema in configured_schemas if schema in selected_schema_set]
-            kwargs['only_schemas'] = narrowed or configured_schemas
-        else:
-            kwargs['only_schemas'] = configured_schemas
-    elif only_schemas:
-        kwargs['only_schemas'] = list(only_schemas)
-
-    if only_tables:
-        kwargs['only_tables'] = list(only_tables)
+        kwargs['only_schemas'] = config['filter_dbs'].split(',')
 
     if config['use_gtid']:
 
@@ -1675,14 +1703,8 @@ def sync_binlog_stream(
     reader = None
 
     try:
-        selected_tables = _selected_binlog_tables(binlog_streams_map)
-        selected_schemas = _selected_binlog_schemas(binlog_streams_map)
-        reader_kwargs = {}
-        if selected_tables:
-            reader_kwargs['only_tables'] = selected_tables
-        if selected_schemas:
-            reader_kwargs['only_schemas'] = selected_schemas
-        reader = create_binlog_stream_reader(runtime_config, log_file, log_pos, gtid, **reader_kwargs)
+        reader = create_binlog_stream_reader(runtime_config, log_file, log_pos, gtid)
+        _install_table_metadata_cache(reader, _selected_binlog_table_pairs(binlog_streams_map))
 
         if end_log_file is None:
             end_log_file, end_log_pos = fetch_current_log_file_and_pos(mysql_conn)

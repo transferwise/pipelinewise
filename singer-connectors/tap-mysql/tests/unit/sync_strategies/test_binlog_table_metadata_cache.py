@@ -1,13 +1,19 @@
 """Caching of information_schema.columns metadata across binlog rotations and unselected tables."""
 
 import struct
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 from pymysql.protocol import MysqlPacket
-from pymysqlreplication.constants import FIELD_TYPE, QUERY_EVENT, ROTATE_EVENT, TABLE_MAP_EVENT
+from pymysqlreplication.constants import (
+    FIELD_TYPE,
+    QUERY_EVENT,
+    ROTATE_EVENT,
+    TABLE_MAP_EVENT,
+    WRITE_ROWS_EVENT_V2,
+)
 from pymysqlreplication.event import QueryEvent
-from singer import CatalogEntry, Schema
+from singer import CatalogEntry, RecordMessage, Schema
 
 from tap_mysql.sync_strategies import binlog
 
@@ -53,9 +59,26 @@ def _table_map_packet(
     return _packet(TABLE_MAP_EVENT, body, log_pos)
 
 
-def _rotate_packet(next_binlog: str, next_pos: int, log_pos: int) -> MysqlPacket:
+def _write_rows_packet(
+    table_id: int, row_values: list[int], log_pos: int, flags: int = 1,
+) -> MysqlPacket:
+    column_count = len(row_values)
+    present_bitmap = bytes([(1 << column_count) - 1])
+    null_bitmap = bytes((column_count + 7) // 8)
+    row_bytes = b''.join(struct.pack('<i', value) for value in row_values)
+    body = (
+        table_id.to_bytes(6, 'little')
+        + struct.pack('<HHB', flags, 2, column_count)
+        + present_bitmap
+        + null_bitmap
+        + row_bytes
+    )
+    return _packet(WRITE_ROWS_EVENT_V2, body, log_pos)
+
+
+def _rotate_packet(next_binlog: str, next_pos: int, log_pos: int, timestamp: int = 1_700_000_000) -> MysqlPacket:
     body = struct.pack('<Q', next_pos) + next_binlog.encode()
-    return _packet(ROTATE_EVENT, body, log_pos)
+    return _packet(ROTATE_EVENT, body, log_pos, timestamp=timestamp)
 
 
 def _query_packet(query: str, log_pos: int, schema: str = 'db') -> MysqlPacket:
@@ -115,8 +138,7 @@ def _make_reader(
     packets: list[MysqlPacket],
     metadata_by_table: dict[tuple[str, str], list[dict[str, object]]],
     calls: list[tuple[str, str]],
-    only_tables: list[str] | None = None,
-    only_schemas: list[str] | None = None,
+    selected_tables: frozenset[tuple[str, str]] | None = None,
 ):
     def fake_wrapper(**kwargs):
         if kwargs.get('db') == 'information_schema':
@@ -125,9 +147,9 @@ def _make_reader(
 
     config = {'engine': 'mariadb', 'use_gtid': False, 'server_id': 123}
     with patch.object(binlog, 'make_connection_wrapper', return_value=fake_wrapper):
-        reader = binlog.create_binlog_stream_reader(
-            config, 'mysql-bin.000001', 4, None, only_tables=only_tables, only_schemas=only_schemas,
-        )
+        reader = binlog.create_binlog_stream_reader(config, 'mysql-bin.000001', 4, None)
+    if selected_tables is not None:
+        binlog._install_table_metadata_cache(reader, selected_tables)
     reader._stream_connection = _FakeStreamConnection(packets)
     reader._BinLogStreamReader__connected_stream = True
     return reader
@@ -149,32 +171,94 @@ def _stream_entry(schema: str, table: str) -> CatalogEntry:
     )
 
 
-def test_binlog_rotation_reuses_cached_column_metadata_and_skips_unselected_tables():
+def test_binlog_rotation_reuses_cached_column_metadata_and_skips_unselected_pair_lookups():
+    calls: list[tuple[str, str]] = []
+    metadata_by_table = {
+        ('db1', 'orders'): [_column('id', 1)],
+        ('db2', 'customers'): [_column('id', 1)],
+    }
+    # Crossed unselected pairs (db1.customers, db2.orders) are absent from metadata_by_table
+    # and must neither query information_schema.columns nor trigger TableMetadataUnavailableError.
+    packets = [
+        _table_map_packet(10, 'db1', 'orders', 1, log_pos=100),
+        _write_rows_packet(10, [1], log_pos=120),
+        _table_map_packet(11, 'db1', 'customers', 1, log_pos=140),
+        _write_rows_packet(11, [999], log_pos=160),
+        _table_map_packet(12, 'db2', 'orders', 1, log_pos=180),
+        _write_rows_packet(12, [888], log_pos=200),
+        _rotate_packet('mysql-bin.000002', 4, log_pos=220),
+        # New table_ids after rotation/restart for selected and unselected tables.
+        _table_map_packet(99, 'db1', 'orders', 1, log_pos=260),
+        _write_rows_packet(99, [2], log_pos=280),
+        _table_map_packet(100, 'db2', 'customers', 1, log_pos=300),
+        _write_rows_packet(100, [3], log_pos=320),
+        _table_map_packet(101, 'db2', 'orders', 1, log_pos=340),
+        _write_rows_packet(101, [777], log_pos=360),
+        _eof_packet(),
+    ]
+    entry_orders = _stream_entry('db1', 'orders')
+    entry_customers = _stream_entry('db2', 'customers')
+    streams = {
+        'db1-orders': {'catalog_entry': entry_orders, 'desired_columns': set(entry_orders.schema.properties)},
+        'db2-customers': {'catalog_entry': entry_customers, 'desired_columns': set(entry_customers.schema.properties)},
+    }
+    state = {'bookmarks': {
+        sid: {'log_file': 'mysql-bin.000001', 'log_pos': 4, 'version': 1} for sid in streams
+    }}
+    reader = _make_reader(
+        packets, metadata_by_table, calls, selected_tables=binlog._selected_binlog_table_pairs(streams),
+    )
+
+    emitted = []
+    with patch.object(binlog.singer, 'write_message', side_effect=emitted.append):
+        binlog._run_binlog_sync(
+            None, reader, streams, state, {'engine': 'mariadb', 'use_gtid': False}, 'mysql-bin.000002', 360,
+        )
+
+    records = [(msg.stream, msg.record['id']) for msg in emitted if isinstance(msg, RecordMessage)]
+    assert records == [('db1-orders', 1), ('db1-orders', 2), ('db2-customers', 3)]
+    assert 10 not in reader.table_map
+    assert 99 in reader.table_map
+    assert calls == [('db1', 'orders'), ('db2', 'customers')]
+    # Standalone unselected suffix at log_pos=360 still advances the file/position checkpoint.
+    assert state['bookmarks']['db1-orders']['log_file'] == 'mysql-bin.000002'
+    assert state['bookmarks']['db1-orders']['log_pos'] == 360
+
+
+def test_zero_timestamp_rotation_table_id_reuse_does_not_misattribute_rows():
     calls: list[tuple[str, str]] = []
     metadata_by_table = {
         ('db', 'orders'): [_column('id', 1)],
-        ('db', 'other_table'): [_column('id', 1)],
-        ('other_db', 'orders'): [_column('id', 1)],
     }
     packets = [
         _table_map_packet(10, 'db', 'orders', 1, log_pos=100),
-        _table_map_packet(11, 'db', 'other_table', 1, log_pos=150),
-        _table_map_packet(12, 'other_db', 'orders', 1, log_pos=175),
-        _rotate_packet('mysql-bin.000002', 4, log_pos=200),
-        # New table_id after rotation/restart for the same table.
-        _table_map_packet(99, 'db', 'orders', 1, log_pos=300),
-        _table_map_packet(100, 'db', 'other_table', 1, log_pos=350),
-        _table_map_packet(101, 'other_db', 'orders', 1, log_pos=375),
+        _write_rows_packet(10, [1], log_pos=120),
+        # Artificial zero-timestamp ROTATE_EVENT after an unclean server restart.
+        _rotate_packet('mysql-bin.000002', 4, log_pos=140, timestamp=0),
+        # Unselected table reuses table_id=10 in the new binlog file.
+        _table_map_packet(10, 'db', 'other', 1, log_pos=180),
+        _write_rows_packet(10, [999], log_pos=200),
+        # Selected table arrives on a new table_id in the new file.
+        _table_map_packet(11, 'db', 'orders', 1, log_pos=240),
+        _write_rows_packet(11, [2], log_pos=260),
         _eof_packet(),
     ]
-    reader = _make_reader(packets, metadata_by_table, calls, only_tables=['orders'], only_schemas=['db'])
+    entry = _stream_entry('db', 'orders')
+    streams = {'db-orders': {'catalog_entry': entry, 'desired_columns': set(entry.schema.properties)}}
+    state = {'bookmarks': {'db-orders': {'log_file': 'mysql-bin.000001', 'log_pos': 4, 'version': 1}}}
+    reader = _make_reader(
+        packets, metadata_by_table, calls, selected_tables=binlog._selected_binlog_table_pairs(streams),
+    )
 
-    events = list(reader)
+    emitted = []
+    with patch.object(binlog.singer, 'write_message', side_effect=emitted.append):
+        binlog._run_binlog_sync(
+            None, reader, streams, state, {'engine': 'mariadb', 'use_gtid': False}, 'mysql-bin.000002', 260,
+        )
 
-    assert len(events) == 3  # TableMap(10), Rotate, TableMap(99); unselected tables and schemas filtered out
-    assert 10 not in reader.table_map
-    assert 99 in reader.table_map
-    assert [col.name for col in reader.table_map[99].columns] == ['id']
+    records = [(msg.stream, msg.record['id']) for msg in emitted if isinstance(msg, RecordMessage)]
+    assert records == [('db-orders', 1), ('db-orders', 2)]
+    assert reader.table_map[10].table == 'other'
     assert calls == [('db', 'orders')]
 
 
@@ -192,7 +276,9 @@ def test_same_table_name_in_different_schemas_uses_separate_cache_entries():
         _table_map_packet(21, 'db2', 'orders', 1, log_pos=350),
         _eof_packet(),
     ]
-    reader = _make_reader(packets, metadata_by_table, calls, only_tables=['orders'])
+    reader = _make_reader(
+        packets, metadata_by_table, calls, selected_tables=frozenset({('db1', 'orders'), ('db2', 'orders')}),
+    )
 
     list(reader)
 
@@ -217,18 +303,20 @@ def test_ddl_query_event_invalidates_cache_while_transaction_control_preserves_i
         _query_packet('SAVEPOINT sp1', log_pos=120),
         _query_packet('RELEASE SAVEPOINT sp1', log_pos=140),
         _query_packet('ROLLBACK TO SAVEPOINT sp1', log_pos=160),
-        _query_packet('COMMIT /* app */', log_pos=180),
+        _query_packet('COMMIT AND NO CHAIN /* app */', log_pos=180),
         _query_packet('BEGIN WORK;', log_pos=190),
-        _query_packet('COMMIT;', log_pos=200),
+        _query_packet('ROLLBACK WORK AND CHAIN;', log_pos=200),
         _rotate_packet('mysql-bin.000002', 4, log_pos=220),
         _table_map_packet(11, 'db', 'orders', 1, log_pos=240),
         _query_packet(ddl_query, log_pos=260),
         _query_packet('BEGIN', log_pos=270),
         _table_map_packet(12, 'db', 'orders', 2, log_pos=280),
-        _query_packet('COMMIT /* end */', log_pos=300),
+        _query_packet('COMMIT RELEASE', log_pos=300),
         _eof_packet(),
     ]
-    reader = _make_reader(packets, metadata_by_table, calls, only_tables=['orders'], only_schemas=['db'])
+    reader = _make_reader(
+        packets, metadata_by_table, calls, selected_tables=frozenset({('db', 'orders')}),
+    )
 
     original_fetchone = reader.fetchone
 
@@ -259,38 +347,11 @@ def test_empty_metadata_lookup_is_not_cached():
     metadata_by_table: dict[tuple[str, str], list[dict[str, object]]] = {
         ('db', 'orders'): [],
     }
-    reader = _make_reader([_eof_packet()], metadata_by_table, calls, only_tables=['orders'])
+    reader = _make_reader(
+        [_eof_packet()], metadata_by_table, calls, selected_tables=frozenset({('db', 'orders')}),
+    )
 
     assert reader._BinLogStreamReader__get_table_information('db', 'orders') == []
     metadata_by_table[('db', 'orders')] = [_column('id', 1)]
     assert [c['COLUMN_NAME'] for c in reader._BinLogStreamReader__get_table_information('db', 'orders')] == ['id']
     assert calls == [('db', 'orders'), ('db', 'orders')]
-
-
-def test_sync_binlog_stream_passes_selected_tables_to_reader():
-    config = {'engine': 'mariadb', 'use_gtid': False}
-    entry_b = _stream_entry('db', 'zeta')
-    entry_a = _stream_entry('db', 'alpha')
-    entry_dup = _stream_entry('other_db', 'alpha')
-    streams = {
-        'db-zeta': {'catalog_entry': entry_b, 'desired_columns': set(entry_b.schema.properties)},
-        'db-alpha': {'catalog_entry': entry_a, 'desired_columns': set(entry_a.schema.properties)},
-        'other_db-alpha': {'catalog_entry': entry_dup, 'desired_columns': set(entry_dup.schema.properties)},
-    }
-    state = {'bookmarks': {
-        sid: {'log_file': 'mysql-bin.000001', 'log_pos': 10, 'version': 1} for sid in streams
-    }}
-    reader = Mock()
-
-    with patch.object(binlog, 'verify_binlog_config'), \
-            patch.object(binlog, 'calculate_bookmark', return_value=('mysql-bin.000001', 10)), \
-            patch.object(binlog, 'verify_binlog_checkpoint'), \
-            patch.object(binlog, 'create_binlog_stream_reader', return_value=reader) as create_reader, \
-            patch.object(binlog, 'fetch_current_log_file_and_pos', return_value=('mysql-bin.000001', 20)), \
-            patch.object(binlog, '_run_binlog_sync', return_value=('mysql-bin.000001', 20)), \
-            patch.object(binlog.singer, 'write_message'):
-        binlog.sync_binlog_stream(None, config, streams, state)
-
-    create_reader.assert_called_once_with(
-        config, 'mysql-bin.000001', 10, None, only_tables=['alpha', 'zeta'], only_schemas=['db', 'other_db'],
-    )
