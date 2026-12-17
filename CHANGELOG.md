@@ -1,10 +1,12 @@
-0.103.7 (2026-12-17)
+0.104.0 (2026-12-17)
 --------------------
 
-- Add the optional `tap-mysql` setting `db_conn.cache_binlog_table_metadata` (default `false`) to reduce repeated `information_schema.columns` queries during LOG_BASED replication on high-write MariaDB and MySQL sources. When enabled, the binlog reader skips metadata lookups for unselected `(schema, table)` pairs while keeping table-map identity and checkpoint boundaries intact, and caches selected-table column metadata per `(schema, table)` and active `table_id` across binlog rotations for the run.
-- Refresh cached `tap-mysql` binlog metadata safely across restarts, failovers, and DDL when `cache_binlog_table_metadata` is enabled. File transitions clear `table_id` mappings, stream reconnects reset `table_id` mappings, cached metadata, and the metadata control connection, selected-schema table DDL clears `table_id` mappings and evicts cached metadata for the affected schema, and any changed `table_id` forces a fresh lookup. See [MySQL/MariaDB operational notes](docs/connectors/taps/mysql.rst#operational-notes).
-- Match exact `(schema, table)` pairs during `tap-mysql` binlog row routing to prevent hyphenated stream-ID collisions, and recognize normalized transaction start and end statements during checkpoint tracking.
+- Add the optional `tap-mysql` setting `db_conn.cache_binlog_table_metadata` (default `false`) to skip `information_schema.columns` lookups for unselected tables and cache selected-table column metadata per `(schema, table)` and active `table_id` across binlog rotations.
+- Refresh cached `tap-mysql` binlog metadata on binlog file transitions, stream reconnects, selected-schema table DDL, and changed `table_id` values. See [MySQL/MariaDB operational notes](docs/connectors/taps/mysql.rst#operational-notes).
+- Match exact `(schema, table)` pairs during `tap-mysql` binlog row routing and fail fast with `ValueError` in `generate_streams_map()` when two selected tables collide on the same `tap_stream_id`.
+- Share normalized transaction start and end recognition across `tap-mysql` binlog checkpoint tracking and legacy bookmark boundary recovery.
 - Keep existing per-rotation lookup behaviour on existing taps by default; opt in per tap with `db_conn.cache_binlog_table_metadata: true` without state or server configuration changes.
+- Recover from an `Ambiguous binlog tap_stream_id` error on upgrade by deselecting or renaming one of the colliding tables.
 
 0.103.6 (2026-12-11)
 --------------------

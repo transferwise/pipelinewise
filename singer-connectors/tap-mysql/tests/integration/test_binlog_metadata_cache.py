@@ -1,6 +1,7 @@
 """Live-database integration tests for opt-in binlog column metadata caching."""
 
 import copy
+import time
 
 import pytest
 import singer
@@ -66,7 +67,9 @@ def _replication_setup(connection, use_gtid: bool, cache_metadata: bool):
     return config, binlog.generate_streams_map([stream]), {'bookmarks': {stream.tap_stream_id: bookmark}}
 
 
-def _spy_information_schema_lookups(monkeypatch) -> list[tuple[str, str, list[str]]]:
+def _spy_information_schema_lookups(
+    monkeypatch, stream_read_timeout: float | None = None,
+) -> list[tuple[str, str, list[str]]]:
     """Record every live information_schema.columns lookup and returned column names."""
     lookups: list[tuple[str, str, list[str]]] = []
     original_factory = binlog.make_connection_wrapper
@@ -75,6 +78,8 @@ def _spy_information_schema_lookups(monkeypatch) -> list[tuple[str, str, list[st
         wrapped = original_factory(config)
 
         def spying_wrapper(*args, **kwargs):
+            if stream_read_timeout is not None and kwargs.get('db') != 'information_schema':
+                kwargs = {**kwargs, 'read_timeout': stream_read_timeout}
             conn = wrapped(*args, **kwargs)
             if kwargs.get('db') != 'information_schema':
                 return conn
@@ -119,12 +124,55 @@ def _spy_information_schema_lookups(monkeypatch) -> list[tuple[str, str, list[st
 
 
 @pytest.mark.parametrize('use_gtid', [False, True])
+def test_sync_binlog_stream_caches_across_rotations_and_skips_unselected(
+    binlog_source, use_gtid: bool, monkeypatch,
+):
+    """Exercise the production sync_binlog_stream entry point across binlog rotations."""
+    connection = binlog_source
+    config, streams, state = _replication_setup(connection, use_gtid=use_gtid, cache_metadata=True)
+    lookups = _spy_information_schema_lookups(monkeypatch)
+
+    with connect_with_backoff(connection) as source:
+        with source.cursor() as cursor:
+            cursor.execute("INSERT INTO cached_selected VALUES (1, 'before_rotate')")
+            cursor.execute("INSERT INTO cached_unselected VALUES (10, 'ignored_before_rotate')")
+            source.commit()
+
+            _flush_binary_logs(cursor)
+            cursor.execute("INSERT INTO cached_selected VALUES (2, 'after_rotate_1')")
+            cursor.execute("INSERT INTO cached_unselected VALUES (11, 'ignored_after_rotate_1')")
+            source.commit()
+
+            _flush_binary_logs(cursor)
+            cursor.execute("INSERT INTO cached_selected VALUES (3, 'after_rotate_2')")
+            source.commit()
+
+    emitted_records: list[dict] = []
+
+    def capture_message(msg):
+        if isinstance(msg, singer.RecordMessage):
+            emitted_records.append({k: msg.record[k] for k in ('id', 'content')})
+
+    monkeypatch.setattr(singer, 'write_message', capture_message)
+    binlog.sync_binlog_stream(connection, config, streams, copy.deepcopy(state))
+
+    assert lookups == [
+        (test_utils.DB_NAME, 'cached_selected', ['id', 'content']),
+    ]
+    assert emitted_records == [
+        {'id': 1, 'content': 'before_rotate'},
+        {'id': 2, 'content': 'after_rotate_1'},
+        {'id': 3, 'content': 'after_rotate_2'},
+    ]
+
+
+@pytest.mark.parametrize('use_gtid', [False, True])
 def test_binlog_metadata_cache_rotations_mid_sync_ddl_and_unselected(
     binlog_source, use_gtid: bool, monkeypatch,
 ):
     connection = binlog_source
     config, streams, state = _replication_setup(connection, use_gtid=use_gtid, cache_metadata=True)
-    lookups = _spy_information_schema_lookups(monkeypatch)
+    lookups = _spy_information_schema_lookups(monkeypatch, stream_read_timeout=10.0)
     bookmark = next(iter(state['bookmarks'].values()))
 
     with connect_with_backoff(connection) as source:
@@ -148,11 +196,14 @@ def test_binlog_metadata_cache_rotations_mid_sync_ddl_and_unselected(
         None if use_gtid else bookmark['log_pos'],
         bookmark.get('gtid') if use_gtid else None,
     )
-    # Keep the dump stream open across the mid-sync ALTER TABLE instead of racing BINLOG_DUMP_NON_BLOCK EOF.
+    # Keep the dump stream open across the mid-sync ALTER TABLE instead of racing BINLOG_DUMP_NON_BLOCK EOF;
+    # stream_read_timeout=10.0 and a wall-clock deadline prevent hanging if expected events fail to arrive.
     reader._BinLogStreamReader__blocking = True
     binlog._install_table_metadata_cache(reader, binlog._selected_binlog_table_pairs(streams))
+    selected_key = (test_utils.DB_NAME, 'cached_selected')
 
     decoded_rows: list[dict] = []
+    deadline = time.monotonic() + 15.0
     try:
         # Phase 1: consume 3 binlog files (2 rotations) on the live reader before any DDL exists.
         for event in reader:
@@ -160,10 +211,13 @@ def test_binlog_metadata_cache_rotations_mid_sync_ddl_and_unselected(
                 decoded_rows.extend(row['values'] for row in event.rows)
             if len(decoded_rows) == 3:
                 break
+            if time.monotonic() > deadline:
+                pytest.fail(f'Timed out waiting for Phase 1 events; decoded_rows={decoded_rows!r}')
 
         assert lookups == [
             (test_utils.DB_NAME, 'cached_selected', ['id', 'content']),
         ]
+        assert selected_key in reader._table_metadata_cache
         assert decoded_rows == [
             {'id': 1, 'content': 'before_rotate'},
             {'id': 2, 'content': 'after_rotate_1'},
@@ -185,16 +239,27 @@ def test_binlog_metadata_cache_rotations_mid_sync_ddl_and_unselected(
                 source.commit()
 
         seen_post_alter_unselected = False
+        saw_ddl_eviction = False
         for event in reader:
             if isinstance(event, QueryEvent):
                 normalized = binlog._normalize_sql_query(event.query)
+                was_cached = selected_key in reader._table_metadata_cache
                 binlog._invalidate_table_metadata_for_query(reader, event, normalized)
+                if was_cached and 'ALTER TABLE' in normalized.upper():
+                    assert selected_key not in reader._table_metadata_cache
+                    saw_ddl_eviction = True
             elif isinstance(event, WriteRowsEvent) and event.table == 'cached_selected':
                 decoded_rows.extend(row['values'] for row in event.rows)
             elif isinstance(event, WriteRowsEvent) and event.table == 'cached_unselected':
                 seen_post_alter_unselected = True
             if len(decoded_rows) == 5 and seen_post_alter_unselected:
                 break
+            if time.monotonic() > deadline:
+                pytest.fail(
+                    f'Timed out waiting for Phase 2 events; decoded_rows={decoded_rows!r}, '
+                    f'seen_post_alter_unselected={seen_post_alter_unselected}',
+                )
+        assert saw_ddl_eviction is True
     finally:
         reader.close()
 

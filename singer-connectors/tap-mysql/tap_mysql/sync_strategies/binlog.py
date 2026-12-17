@@ -660,10 +660,11 @@ def _observe_binlog_boundary(event, transaction_start, transaction_open, last_bo
     if event_type == 'xid':
         return None, False, event_pos
     if event_type == 'query':
-        query = _binlog_info(event).strip().upper()
-        if re.fullmatch(r'BEGIN(?:\s+WORK)?', query):
+        query = _binlog_info(event)
+        normalized = _normalize_sql_query(query)
+        if _is_transaction_start_query(query, normalized):
             return transaction_start if transaction_start is not None else event_pos, True, last_boundary
-        if re.fullmatch(r'(?:COMMIT|ROLLBACK)(?:\s+WORK)?(?:\s*/\*.*\*/)?', query):
+        if _is_transaction_end_query(query, normalized):
             return None, False, event_pos
         if not transaction_open:
             return None, False, event_pos
@@ -1195,8 +1196,10 @@ def _unescape_sql_identifier(token: str) -> str:
 def _normalize_sql_query(raw_query: str | bytes) -> str:
     """Strip SQL comments while unwrapping MySQL and MariaDB executable comments."""
     query = _decode_sql_text(raw_query)
-    tokens = re.findall(r'`(?:``|[^`])*`|"(?:""|[^"])*"|/\*.*?\*/|--(?=\s)[^\r\n]*|\#[^\r\n]*|[\w$]+|[^\s]',
-                        query, flags=re.DOTALL)
+    tokens = re.findall(
+        r"`(?:``|[^`])*`|\"(?:\"\"|[^\"])*\"|'(?:''|\\.|[^'\\])*'|/\*.*?\*/|--(?=\s)[^\r\n]*|\#[^\r\n]*|[\w$]+|[^\s]",
+        query, flags=re.DOTALL,
+    )
     return ' '.join(re.sub(r'/\*(?:M)?!\d*\s*(.*?)\*/', r'\1', token, flags=re.DOTALL)
                     for token in tokens if not token.startswith(('--', '#')) and (
                         not token.startswith('/*') or re.match(r'/\*(?:M)?!', token)))

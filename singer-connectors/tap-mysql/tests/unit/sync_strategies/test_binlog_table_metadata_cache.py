@@ -899,3 +899,26 @@ def test_quoted_semicolon_schema_ddl_evicts_target_and_qualified_drop_preserves_
     assert [col.name for col in reader.table_map[10].columns] == ['id', 'note']
     assert [col.name for col in reader.table_map[11].columns] == ['id']
     assert calls == [('sales;archive', 'orders'), ('db2', 'customers'), ('sales;archive', 'orders')]
+
+
+def test_normalize_sql_preserves_escaped_single_quoted_strings_and_boundary_matches_start_transaction():
+    normalized = binlog._normalize_sql_query(
+        r"ALTER TABLE `db1`.`orders` COMMENT 'it\'s; # not a comment -- still string'",
+    )
+    assert binlog._split_sql_statements(normalized) == [normalized]
+
+    tx_start, tx_open, last_boundary = binlog._observe_binlog_boundary(
+        ('mysql-bin.000001', 120, 'Query', 1, 150, b'START TRANSACTION READ WRITE;'),
+        None,
+        False,
+        100,
+    )
+    assert (tx_start, tx_open, last_boundary) == (120, True, 100)
+
+    tx_start, tx_open, last_boundary = binlog._observe_binlog_boundary(
+        ('mysql-bin.000001', 180, 'Query', 1, 210, b'COMMIT AND CHAIN;'),
+        tx_start,
+        tx_open,
+        last_boundary,
+    )
+    assert (tx_start, tx_open, last_boundary) == (None, False, 180)
