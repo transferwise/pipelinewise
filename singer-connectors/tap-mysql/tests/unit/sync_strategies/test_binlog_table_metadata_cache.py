@@ -408,6 +408,52 @@ def test_hyphenated_stream_id_collision_skips_unselected_rows_without_empty_reco
     assert state['bookmarks']['db-test-orders']['log_pos'] == 160
 
 
+def test_gtid_same_filename_stream_reconnect_clears_table_map():
+    calls: list[tuple[str, str]] = []
+    metadata_by_table = {('db', 'orders'): [_column('id', 1)]}
+    first_conn = _FakeStreamConnection([
+        _rotate_packet('mysql-bin.000001', 4, log_pos=4, timestamp=0),
+        _table_map_packet(10, 'db', 'staging', 1, log_pos=100),
+        _write_rows_packet(10, [1], log_pos=120),
+    ])
+    # Failover target reuses the exact same binlog filename and assigns table_id=10 to selected db.orders.
+    second_conn = _FakeStreamConnection([
+        _rotate_packet('mysql-bin.000001', 4, log_pos=4, timestamp=0),
+        _table_map_packet(10, 'db', 'orders', 1, log_pos=160),
+        _write_rows_packet(10, [55], log_pos=180),
+        _eof_packet(),
+    ])
+    stream_conns = iter([first_conn, second_conn])
+
+    def fake_wrapper(**kwargs):
+        if kwargs.get('db') == 'information_schema':
+            return _FakeControlConnection(metadata_by_table, calls)
+        return next(stream_conns)
+
+    entry = _stream_entry('db', 'orders')
+    streams = {'db-orders': {'catalog_entry': entry, 'desired_columns': set(entry.schema.properties)}}
+    config = {'engine': 'mariadb', 'use_gtid': True, 'server_id': 123}
+    with patch.object(binlog, 'make_connection_wrapper', return_value=fake_wrapper):
+        reader = binlog.create_binlog_stream_reader(config, None, None, '0-1-1')
+    binlog._install_table_metadata_cache(reader, binlog._selected_binlog_table_pairs(streams))
+
+    reader._stream_connection = reader.pymysql_wrapper()
+    reader._BinLogStreamReader__connected_stream = True
+    first_events = [reader.fetchone(), reader.fetchone()]
+    assert [e.table for e in first_events] == ['staging', 'staging']
+    assert calls == []
+
+    # Simulate GTID reconnect opening a fresh stream connection to a server with the same binlog name.
+    reader._stream_connection = reader.pymysql_wrapper()
+    reconnected_events = list(reader)
+    rows_events = [event for event in reconnected_events if hasattr(event, 'rows')]
+    assert len(rows_events) == 1
+    assert rows_events[0].table == 'orders'
+    assert [col.name for col in rows_events[0].columns] == ['id']
+    assert rows_events[0].rows == [{'values': {'id': 55}}]
+    assert calls == [('db', 'orders')]
+
+
 def test_same_table_name_in_different_schemas_uses_separate_cache_entries():
     calls: list[tuple[str, str]] = []
     metadata_by_table = {

@@ -1231,8 +1231,9 @@ def _selected_binlog_table_pairs(binlog_streams_map: dict[str, Any]) -> frozense
 
 
 def _install_file_transition_table_map_reset(reader: BinLogStreamReader) -> None:
-    """Clear reader.table_map at packet boundaries whenever reader.log_file advances."""
+    """Clear reader.table_map whenever reader.log_file advances or the stream reconnects."""
     last_file = reader.log_file
+    last_stream_conn = getattr(reader, '_stream_connection', None)
 
     def clear_if_file_changed() -> None:
         nonlocal last_file
@@ -1241,9 +1242,14 @@ def _install_file_transition_table_map_reset(reader: BinLogStreamReader) -> None
             reader.table_map.clear()
         last_file = current_file
 
-    def wrap_stream_connection() -> None:
-        stream_conn = getattr(reader, '_stream_connection', None)
-        read_packet = getattr(stream_conn, '_read_packet', None) if stream_conn is not None else None
+    def wrap_stream_connection(stream_conn: Any) -> None:
+        nonlocal last_stream_conn
+        if stream_conn is None:
+            return
+        if last_stream_conn is not None and stream_conn is not last_stream_conn:
+            reader.table_map.clear()
+        last_stream_conn = stream_conn
+        read_packet = getattr(stream_conn, '_read_packet', None)
         if not callable(read_packet) or getattr(read_packet, '_pipelinewise_file_aware', False):
             return
 
@@ -1255,14 +1261,25 @@ def _install_file_transition_table_map_reset(reader: BinLogStreamReader) -> None
         file_aware_read_packet._pipelinewise_file_aware = True
         stream_conn._read_packet = file_aware_read_packet
 
+    original_wrapper = getattr(reader, 'pymysql_wrapper', None)
+    if callable(original_wrapper):
+        @wraps(original_wrapper)
+        def stream_aware_wrapper(*args, **kwargs):
+            conn = original_wrapper(*args, **kwargs)
+            if kwargs.get('db') != 'information_schema':
+                wrap_stream_connection(conn)
+            return conn
+
+        reader.pymysql_wrapper = stream_aware_wrapper
+
     original_fetchone = reader.fetchone
 
     @wraps(original_fetchone)
     def file_aware_fetchone():
-        wrap_stream_connection()
+        wrap_stream_connection(getattr(reader, '_stream_connection', None))
         clear_if_file_changed()
         event = original_fetchone()
-        wrap_stream_connection()
+        wrap_stream_connection(getattr(reader, '_stream_connection', None))
         clear_if_file_changed()
         return event
 
@@ -1384,6 +1401,11 @@ def _run_binlog_sync(  # noqa: C901
     # A set to hold all columns that are detected as we sync but should be ignored cuz they are unsupported types.
     # Saving them here to avoid doing the check if we should ignore a column over and over again
     ignored_columns = {}
+    expected_table_pairs = {
+        stream_id: (common.get_database_name(entry['catalog_entry']), entry['catalog_entry'].table)
+        for stream_id, entry in binlog_streams_map.items()
+        if entry.get('catalog_entry') is not None
+    }
     # Exit from the loop when the reader either runs out of streams to return or we reach
     # the end position (which is Master's)
     for binlog_event in reader:
@@ -1452,12 +1474,11 @@ def _run_binlog_sync(  # noqa: C901
             streams_map_entry = binlog_streams_map.get(tap_stream_id, {})
             catalog_entry = streams_map_entry.get('catalog_entry')
             columns = streams_map_entry.get('desired_columns')
-            if catalog_entry is not None:
-                entry_schema = common.get_database_name(catalog_entry)
-                entry_table = catalog_entry.table
-                if (entry_schema and entry_table
-                        and (binlog_event.schema, binlog_event.table) != (entry_schema, entry_table)):
-                    catalog_entry = None
+            expected_pair = expected_table_pairs.get(tap_stream_id)
+            if (catalog_entry is not None and expected_pair is not None
+                    and expected_pair[0] and expected_pair[1]
+                    and (binlog_event.schema, binlog_event.table) != expected_pair):
+                catalog_entry = None
 
             if not catalog_entry or _event_already_bookmarked(
                     initial_bookmarks.get(tap_stream_id, {}), log_file, log_pos,
