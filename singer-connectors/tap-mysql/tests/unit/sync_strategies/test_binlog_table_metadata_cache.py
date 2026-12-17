@@ -38,10 +38,17 @@ def _packet(event_type: int, body: bytes, log_pos: int, timestamp: int = 1_700_0
 
 
 def _table_map_packet(
-    table_id: int, schema: str, table: str, column_count: int, log_pos: int,
+    table_id: int,
+    schema: str,
+    table: str,
+    column_count: int,
+    log_pos: int,
+    column_types: bytes | None = None,
+    column_meta: bytes = b'',
 ) -> MysqlPacket:
     schema_bytes = schema.encode()
     table_bytes = table.encode()
+    types_bytes = bytes([FIELD_TYPE.LONG] * column_count) if column_types is None else column_types
     null_bitmap = bytes((column_count + 7) // 8)
     body = (
         table_id.to_bytes(6, 'little')
@@ -52,8 +59,9 @@ def _table_map_packet(
         + table_bytes
         + b'\x00'
         + struct.pack('<B', column_count)
-        + bytes([FIELD_TYPE.LONG] * column_count)
-        + b'\x00'
+        + types_bytes
+        + struct.pack('<B', len(column_meta))
+        + column_meta
         + null_bitmap
     )
     return _packet(TABLE_MAP_EVENT, body, log_pos)
@@ -671,6 +679,71 @@ def test_quoted_escaped_schema_ddl_evicts_matching_schema_and_ignores_table_name
     assert [col.name for col in reader.table_map[10].columns] == ['id', 'extra']
     assert [col.name for col in reader.table_map[11].columns] == ['id']
     assert calls == [('db`one', 'items'), ('orders', 'items'), ('db`one', 'items')]
+
+
+@pytest.mark.parametrize(('ddl_query', 'event_schema'), [
+    ('ALTER TABLE other_db.staging RENAME TO db1.orders', 'other_db'),
+    ('ALTER TABLE other_db.staging RENAME TO orders', 'db1'),
+    ('ALTER TABLE other_db.t1 EXCHANGE PARTITION p0 WITH TABLE db1.orders', 'other_db'),
+])
+def test_cross_schema_alter_rename_and_exchange_evict_target_schema(ddl_query: str, event_schema: str):
+    calls: list[tuple[str, str]] = []
+    metadata_by_table = {('db1', 'orders'): [_column('id', 1)]}
+    packets = [
+        _table_map_packet(10, 'other_db', 'staging', 1, log_pos=100),
+        _write_rows_packet(10, [1], log_pos=120),
+        _query_packet(ddl_query, schema=event_schema, log_pos=140),
+        # Selected db1.orders reuses table_id=10 in the same binlog file.
+        _table_map_packet(10, 'db1', 'orders', 1, log_pos=160),
+        _write_rows_packet(10, [42], log_pos=180),
+        _eof_packet(),
+    ]
+    entry = _stream_entry('db1', 'orders')
+    streams = {'db1-orders': {'catalog_entry': entry, 'desired_columns': set(entry.schema.properties)}}
+    state = {'bookmarks': {'db1-orders': {'log_file': 'mysql-bin.000001', 'log_pos': 4, 'version': 1}}}
+    reader = _make_reader(
+        packets, metadata_by_table, calls, selected_tables=binlog._selected_binlog_table_pairs(streams),
+    )
+
+    emitted = []
+    with patch.object(binlog.singer, 'write_message', side_effect=emitted.append):
+        binlog._run_binlog_sync(
+            None, reader, streams, state, {'engine': 'mariadb', 'use_gtid': False}, 'mysql-bin.000001', 180,
+        )
+
+    records = [(msg.stream, msg.record) for msg in emitted if isinstance(msg, RecordMessage)]
+    assert records == [('db1-orders', {'id': 42})]
+    assert calls == [('db1', 'orders')]
+
+
+def test_unselected_multi_column_table_placeholder_parses_variable_metadata_types():
+    calls: list[tuple[str, str]] = []
+    metadata_by_table = {('db', 'orders'): [_column('id', 1)]}
+    # 3-column unselected table: LONG (0 meta bytes), VARCHAR(255) (2 bytes), BLOB(2) (1 byte).
+    packets = [
+        _table_map_packet(
+            10,
+            'db',
+            'wide_unselected',
+            3,
+            log_pos=100,
+            column_types=bytes([FIELD_TYPE.LONG, FIELD_TYPE.VARCHAR, FIELD_TYPE.BLOB]),
+            column_meta=struct.pack('<HB', 255, 2),
+        ),
+        _table_map_packet(11, 'db', 'orders', 1, log_pos=140),
+        _eof_packet(),
+    ]
+    reader = _make_reader(
+        packets, metadata_by_table, calls, selected_tables=frozenset({('db', 'orders')}),
+    )
+
+    list(reader)
+
+    assert [col.name for col in reader.table_map[10].columns] == [
+        '__dropped_col_0__', '__dropped_col_1__', '__dropped_col_2__',
+    ]
+    assert [col.name for col in reader.table_map[11].columns] == ['id']
+    assert calls == [('db', 'orders')]
 
 
 def test_empty_metadata_lookup_is_not_cached():

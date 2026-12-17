@@ -1153,10 +1153,11 @@ _DROP_SCHEMA_RE = re.compile(
     rf'^DROP\s+(?:DATABASE|SCHEMA)\s+(?:IF\s+EXISTS\s+)?({_SQL_IDENTIFIER})', re.IGNORECASE)
 _SINGLE_TABLE_DDL_TARGET_RE = re.compile(
     rf'^(?:ALTER\s+(?:(?:ONLINE|OFFLINE|IGNORE|NOWAIT|WAIT\s+\d+)\s+)*TABLE'
-    rf'|CREATE\s+(?:OR\s+REPLACE\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?'
+    rf'|CREATE\s+(?:OR\s+REPLACE\s+)?TABLE(?:\s+IF\s+NOT\s+EXISTS)?'
     rf'|TRUNCATE(?:\s+TABLE)?)\s+({_SQL_IDENTIFIER})(?:\s*\.\s*({_SQL_IDENTIFIER}))?',
     re.IGNORECASE,
 )
+_MULTI_TARGET_ALTER_RE = re.compile(r'\b(?:RENAME|EXCHANGE)\b', re.IGNORECASE)
 _TABLE_DDL_RE = re.compile(
     r'^(?:ALTER\s+(?:(?:ONLINE|OFFLINE|IGNORE|NOWAIT|WAIT\s+\d+)\s+)*TABLE'
     r'|RENAME\s+TABLE'
@@ -1262,8 +1263,8 @@ def _reset_ctl_connection(reader: BinLogStreamReader) -> None:
         ctl_conn._get_table_information = None
         try:
             ctl_conn.close()
-        except Exception:
-            pass
+        except (pymysql.err.Error, OSError) as exc:
+            LOGGER.debug('Ignoring error while closing stale binlog control connection: %s', exc)
     reader._BinLogStreamReader__connected_ctl = False
 
 
@@ -1358,8 +1359,8 @@ def _install_table_metadata_cache(
     if not issubclass(type(reader), _REAL_BINLOG_STREAM_READER):
         return reader
     if not callable(getattr(type(reader), '_BinLogStreamReader__get_table_information', None)):
-        LOGGER.warning('Skipping tap-mysql binlog metadata cache: BinLogStreamReader metadata hook unavailable')
         if not getattr(reader, '_pipelinewise_file_reset_installed', False):
+            LOGGER.warning('Skipping tap-mysql binlog metadata cache: BinLogStreamReader metadata hook unavailable')
             _install_file_transition_table_map_reset(reader, None, {'table_id': None})
             reader._pipelinewise_file_reset_installed = True
         return reader
@@ -1382,11 +1383,14 @@ def _install_table_metadata_cache(
             return _UNSELECTED_TABLE_METADATA
         table_id = packet_state['table_id']
         cached = cache.get(key)
-        if cached is not None and (table_id is None or cached[0] == table_id):
+        if cached is not None and table_id is not None and cached[0] == table_id:
             return cached[1]
         columns = fetch_table_information(schema, table)
         if columns:
-            cache[key] = (table_id, columns)
+            if table_id is not None:
+                cache[key] = (table_id, columns)
+        else:
+            cache.pop(key, None)
         return columns
 
     cached_table_information._pipelinewise_table_metadata_cache = cache
@@ -1405,34 +1409,29 @@ def _ddl_affected_schemas(
         event_schema: str, ddl_statements: list[str], selected_schemas: set[str],
 ) -> set[str]:
     """Return selected schemas that may be affected by the given DDL statements."""
-    selected_by_fold = {schema.casefold(): schema for schema in selected_schemas}
+    selected_by_fold: dict[str, set[str]] = {}
+    for schema in selected_schemas:
+        selected_by_fold.setdefault(schema.casefold(), set()).add(schema)
     affected: set[str] = set()
     has_unqualified = False
 
     for stmt in ddl_statements:
         drop_match = _DROP_SCHEMA_RE.match(stmt)
         if drop_match:
-            target = _unescape_sql_identifier(drop_match.group(1)).casefold()
-            if target in selected_by_fold:
-                affected.add(selected_by_fold[target])
+            affected.update(selected_by_fold.get(_unescape_sql_identifier(drop_match.group(1)).casefold(), ()))
             continue
         single_match = _SINGLE_TABLE_DDL_TARGET_RE.match(stmt)
-        if single_match and single_match.group(2):
-            target = _unescape_sql_identifier(single_match.group(1)).casefold()
-            if target in selected_by_fold:
-                affected.add(selected_by_fold[target])
+        if single_match and single_match.group(2) and not _MULTI_TARGET_ALTER_RE.search(stmt):
+            affected.update(selected_by_fold.get(_unescape_sql_identifier(single_match.group(1)).casefold(), ()))
             continue
         has_unqualified = True
         for qualifier, _ in _QUALIFIED_SQL_IDENTIFIER_RE.findall(stmt):
-            target = _unescape_sql_identifier(qualifier).casefold()
-            if target in selected_by_fold:
-                affected.add(selected_by_fold[target])
+            affected.update(selected_by_fold.get(_unescape_sql_identifier(qualifier).casefold(), ()))
 
     if has_unqualified:
         if not event_schema:
             return set(selected_schemas)
-        if event_schema.casefold() in selected_by_fold:
-            affected.add(selected_by_fold[event_schema.casefold()])
+        affected.update(selected_by_fold.get(event_schema.casefold(), ()))
     return affected
 
 
