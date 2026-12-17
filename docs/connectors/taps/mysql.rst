@@ -95,6 +95,12 @@ Configuration
      - No
      - ``false``
      - Stores a GTID bookmark instead of a filename and position.
+   * - ``cache_binlog_table_metadata``
+     - No
+     - ``false``
+     - Reuses selected-table column definitions across binlog rotations and
+       skips ``information_schema.columns`` lookups for unselected tables
+       during LOG_BASED replication.
    * - ``replica_host``
      - No
      - Primary host
@@ -198,16 +204,20 @@ Operational notes
   Binlog replication skips status variables that the bundled decoder does not
   recognize. It still reads the statement and continues. No server setting
   change is needed.
-- LOG_BASED replication skips ``information_schema.columns`` lookups for
-  unselected ``(schema, table)`` pairs. Table-map identity updates and
-  standalone statement boundaries remain intact. For selected tables, the
-  reader caches column metadata per ``(schema, table)`` and active
-  ``table_id`` across binlog rotations for the run. Every binlog file
-  transition clears ``table_id`` mappings. Stream reconnects reset ``table_id``
-  mappings, cached metadata, and the metadata control connection. Table DDL
-  affecting a selected schema clears ``table_id`` mappings and evicts cached
-  metadata for the affected schema. Any new ``table_id`` also forces a fresh
-  metadata lookup. No server setting change is needed.
+- Set ``db_conn.cache_binlog_table_metadata: true`` (default ``false``) to
+  enable opt-in column metadata caching during LOG_BASED replication on
+  high-write sources. When enabled, the binlog reader skips
+  ``information_schema.columns`` lookups for unselected ``(schema, table)``
+  pairs. Table-map identity updates and standalone statement boundaries remain
+  intact. For selected tables, it caches column metadata per
+  ``(schema, table)`` and active ``table_id`` across binlog rotations for the
+  run. Every binlog file transition clears ``table_id`` mappings. Stream
+  reconnects reset ``table_id`` mappings, cached metadata, and the metadata
+  control connection. Table DDL affecting a selected schema clears
+  ``table_id`` mappings and evicts cached metadata for the affected schema.
+  Any new ``table_id`` also forces a fresh metadata lookup. Leaving the
+  setting unset or ``false`` keeps the existing per-rotation lookup behaviour.
+  No server setting change is needed.
 - PipelineWise retries a lost file/position connection twice from
   target-acknowledged state, waiting 30 seconds before the second attempt and
   60 seconds before the third. Recoverable disconnects log warnings; a

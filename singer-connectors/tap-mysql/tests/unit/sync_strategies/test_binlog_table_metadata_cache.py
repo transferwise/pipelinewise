@@ -149,19 +149,25 @@ def _make_reader(
     calls: list[tuple[str, str]],
     selected_tables: frozenset[tuple[str, str]] | None = None,
     use_gtid: bool = False,
+    cache_metadata: bool = True,
 ):
     def fake_wrapper(**kwargs):
         if kwargs.get('db') == 'information_schema':
             return _FakeControlConnection(metadata_by_table, calls)
         raise AssertionError('Stream connection should be injected in unit tests')
 
-    config = {'engine': 'mariadb', 'use_gtid': use_gtid, 'server_id': 123}
+    config = {
+        'engine': 'mariadb',
+        'use_gtid': use_gtid,
+        'server_id': 123,
+        'cache_binlog_table_metadata': cache_metadata,
+    }
     with patch.object(binlog, 'make_connection_wrapper', return_value=fake_wrapper):
         if use_gtid:
             reader = binlog.create_binlog_stream_reader(config, None, None, '0-1-1')
         else:
             reader = binlog.create_binlog_stream_reader(config, 'mysql-bin.000001', 4, None)
-    if selected_tables is not None:
+    if selected_tables is not None and cache_metadata:
         binlog._install_table_metadata_cache(reader, selected_tables)
     reader._stream_connection = _FakeStreamConnection(packets)
     reader._BinLogStreamReader__connected_stream = True
@@ -448,7 +454,12 @@ def test_gtid_same_filename_stream_reconnect_clears_table_map_cache_and_ctl_conn
 
     entry = _stream_entry('db', 'orders')
     streams = {'db-orders': {'catalog_entry': entry, 'desired_columns': set(entry.schema.properties)}}
-    config = {'engine': 'mariadb', 'use_gtid': True, 'server_id': 123}
+    config = {
+        'engine': 'mariadb',
+        'use_gtid': True,
+        'server_id': 123,
+        'cache_binlog_table_metadata': True,
+    }
     with patch.object(binlog, 'make_connection_wrapper', return_value=fake_wrapper):
         reader = binlog.create_binlog_stream_reader(config, None, None, '0-1-1')
     binlog._install_table_metadata_cache(reader, binlog._selected_binlog_table_pairs(streams))
@@ -759,3 +770,73 @@ def test_empty_metadata_lookup_is_not_cached():
     metadata_by_table[('db', 'orders')] = [_column('id', 1)]
     assert [c['COLUMN_NAME'] for c in reader._BinLogStreamReader__get_table_information('db', 'orders')] == ['id']
     assert calls == [('db', 'orders'), ('db', 'orders')]
+
+
+@pytest.mark.parametrize('flag_config', [
+    {},
+    {'cache_binlog_table_metadata': False},
+    {'cache_binlog_table_metadata': 'true'},
+])
+def test_metadata_cache_is_disabled_by_default_and_preserves_rotation_lookups(flag_config: dict[str, object]):
+    calls: list[tuple[str, str]] = []
+    metadata_by_table = {
+        ('db', 'orders'): [_column('id', 1)],
+        ('db', 'unselected'): [_column('id', 1)],
+    }
+    packets = [
+        _table_map_packet(10, 'db', 'orders', 1, log_pos=100),
+        _table_map_packet(11, 'db', 'unselected', 1, log_pos=120),
+        _rotate_packet('mysql-bin.000002', 4, log_pos=140),
+        _table_map_packet(10, 'db', 'orders', 1, log_pos=160),
+        _eof_packet(),
+    ]
+
+    def fake_wrapper(**kwargs):
+        if kwargs.get('db') == 'information_schema':
+            return _FakeControlConnection(metadata_by_table, calls)
+        raise AssertionError('Stream connection should be injected in unit tests')
+
+    config = {'engine': 'mariadb', 'use_gtid': False, 'server_id': 123, **flag_config}
+    with patch.object(binlog, 'make_connection_wrapper', return_value=fake_wrapper):
+        reader = binlog.create_binlog_stream_reader(config, 'mysql-bin.000001', 4, None)
+    reader._stream_connection = _FakeStreamConnection(packets)
+    reader._BinLogStreamReader__connected_stream = True
+
+    assert not hasattr(reader, '_table_metadata_cache')
+    list(reader)
+
+    assert calls == [('db', 'orders'), ('db', 'unselected'), ('db', 'orders')]
+
+
+def test_sync_binlog_stream_installs_cache_only_when_flag_enabled():
+    entry = _stream_entry('db', 'orders')
+    streams = {'db-orders': {'catalog_entry': entry, 'desired_columns': set(entry.schema.properties)}}
+    base_state = {'bookmarks': {'db-orders': {'log_file': 'mysql-bin.000001', 'log_pos': 4, 'version': 1}}}
+
+    def run_with_flag(flag_enabled: bool):
+        installed: list[frozenset[tuple[str, str]] | None] = []
+
+        class _DummyReader:
+            def close(self) -> None:
+                pass
+
+        with (
+            patch.object(binlog, 'verify_binlog_config'),
+            patch.object(binlog, 'calculate_bookmark', return_value=('mysql-bin.000001', 4)),
+            patch.object(binlog, 'recover_legacy_binlog_checkpoint', return_value=4),
+            patch.object(binlog, 'create_binlog_stream_reader', return_value=_DummyReader()),
+            patch.object(
+                binlog,
+                '_install_table_metadata_cache',
+                side_effect=lambda reader, selected=None: (installed.append(selected), reader)[1],
+            ),
+            patch.object(binlog, 'fetch_current_log_file_and_pos', return_value=('mysql-bin.000001', 4)),
+            patch.object(binlog, '_run_binlog_sync', return_value=('mysql-bin.000001', 4)),
+            patch.object(binlog.singer, 'write_message'),
+        ):
+            config = {'engine': 'mariadb', 'use_gtid': False, 'cache_binlog_table_metadata': flag_enabled}
+            binlog.sync_binlog_stream(None, config, streams, {'bookmarks': dict(base_state['bookmarks'])})
+        return installed
+
+    assert run_with_flag(False) == []
+    assert run_with_flag(True) == [frozenset({('db', 'orders')})]

@@ -1,10 +1,10 @@
 0.103.7 (2026-12-17)
 --------------------
 
-- Reduce repeated `information_schema.columns` queries during `tap-mysql` LOG_BASED replication on high-write MariaDB and MySQL sources. The binlog reader skips metadata lookups for unselected `(schema, table)` pairs while keeping table-map identity and checkpoint boundaries intact. Selected tables cache column metadata per `(schema, table)` and active `table_id` across binlog rotations for the run.
-- Refresh `tap-mysql` binlog table mappings and cached column metadata safely across restarts, failovers, and DDL. File transitions clear `table_id` mappings, stream reconnects reset `table_id` mappings, cached metadata, and the metadata control connection, selected-schema table DDL clears `table_id` mappings and cached metadata for the affected schema, and any changed `table_id` forces a fresh lookup. See [MySQL/MariaDB operational notes](docs/connectors/taps/mysql.rst#operational-notes).
+- Add the optional `tap-mysql` setting `db_conn.cache_binlog_table_metadata` (default `false`) to reduce repeated `information_schema.columns` queries during LOG_BASED replication on high-write MariaDB and MySQL sources. When enabled, the binlog reader skips metadata lookups for unselected `(schema, table)` pairs while keeping table-map identity and checkpoint boundaries intact, and caches selected-table column metadata per `(schema, table)` and active `table_id` across binlog rotations for the run.
+- Refresh cached `tap-mysql` binlog metadata safely across restarts, failovers, and DDL when `cache_binlog_table_metadata` is enabled. File transitions clear `table_id` mappings, stream reconnects reset `table_id` mappings, cached metadata, and the metadata control connection, selected-schema table DDL clears `table_id` mappings and evicts cached metadata for the affected schema, and any changed `table_id` forces a fresh lookup. See [MySQL/MariaDB operational notes](docs/connectors/taps/mysql.rst#operational-notes).
 - Match exact `(schema, table)` pairs during `tap-mysql` binlog row routing to prevent hyphenated stream-ID collisions, and recognize normalized transaction start and end statements during checkpoint tracking.
-- Upgrade without YAML, state, or server configuration changes.
+- Keep existing per-rotation lookup behaviour on existing taps by default; opt in per tap with `db_conn.cache_binlog_table_metadata: true` without state or server configuration changes.
 
 0.103.6 (2026-12-11)
 --------------------

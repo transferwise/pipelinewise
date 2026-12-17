@@ -41,6 +41,9 @@
         "use_gtid": {
           "type": "boolean"
         },
+        "cache_binlog_table_metadata": {
+          "type": "boolean"
+        },
         "engine": {
           "enum": ["mariadb", "mysql"]
         },

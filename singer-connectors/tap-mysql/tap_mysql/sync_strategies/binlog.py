@@ -1435,12 +1435,19 @@ def _ddl_affected_schemas(
     return affected
 
 
+def _cache_binlog_table_metadata_enabled(config: Dict[str, Any]) -> bool:
+    """Return whether opt-in binlog column metadata caching is enabled for this tap."""
+    return config.get('cache_binlog_table_metadata', False) is True
+
+
 def _invalidate_table_metadata_for_query(reader: Any, event: QueryEvent, normalized_query: str) -> None:
     """Evict cached metadata and table_map when a DDL QueryEvent may affect a selected schema."""
+    cache = getattr(reader, '_table_metadata_cache', None)
+    if cache is None:
+        return
     ddl_statements = [stmt.strip() for stmt in normalized_query.split(';') if _TABLE_DDL_RE.match(stmt.strip())]
     if not ddl_statements:
         return
-    cache = getattr(reader, '_table_metadata_cache', None)
     table_map = getattr(reader, 'table_map', None)
     allowed = getattr(reader, '_table_metadata_selected', None)
     if allowed is not None:
@@ -1449,10 +1456,9 @@ def _invalidate_table_metadata_for_query(reader: Any, event: QueryEvent, normali
         affected_schemas = _ddl_affected_schemas(event_schema, ddl_statements, selected_schemas)
         if not affected_schemas:
             return
-        if cache is not None:
-            for key in [k for k in cache if k[0] in affected_schemas]:
-                del cache[key]
-    elif cache is not None:
+        for key in [k for k in cache if k[0] in affected_schemas]:
+            del cache[key]
+    else:
         cache.clear()
     if isinstance(table_map, dict):
         table_map.clear()
@@ -1810,7 +1816,10 @@ def create_binlog_stream_reader(
         kwargs['log_pos'] = log_pos
         kwargs['resume_stream'] = True
 
-    return _install_table_metadata_cache(BinLogStreamReader(**kwargs))
+    reader = BinLogStreamReader(**kwargs)
+    if _cache_binlog_table_metadata_enabled(config):
+        return _install_table_metadata_cache(reader)
+    return reader
 
 
 def sync_binlog_stream(
@@ -1872,7 +1881,8 @@ def sync_binlog_stream(
 
     try:
         reader = create_binlog_stream_reader(runtime_config, log_file, log_pos, gtid)
-        _install_table_metadata_cache(reader, _selected_binlog_table_pairs(binlog_streams_map))
+        if _cache_binlog_table_metadata_enabled(runtime_config):
+            _install_table_metadata_cache(reader, _selected_binlog_table_pairs(binlog_streams_map))
 
         if end_log_file is None:
             end_log_file, end_log_pos = fetch_current_log_file_and_pos(mysql_conn)
