@@ -16,7 +16,7 @@ from typing import Dict, Set, Union, Optional, Any, Tuple
 from plpygis import Geometry
 from pymysqlreplication.bitmap import BitGet
 from pymysqlreplication import BinLogStreamReader
-from pymysqlreplication.constants import FIELD_TYPE, STATUS_VAR_KEY
+from pymysqlreplication.constants import BINLOG, FIELD_TYPE, STATUS_VAR_KEY
 from pymysqlreplication.event import (
     RotateEvent, MariadbGtidEvent, GtidEvent, NotImplementedEvent, QueryEvent, XidEvent, XAPrepareEvent,
 )
@@ -1147,15 +1147,23 @@ _TRANSACTION_END_RE = re.compile(
     r'(?:COMMIT|ROLLBACK)(?:\s+WORK)?(?:\s+AND(?:\s+NO)?\s+CHAIN)?(?:\s+(?:NO\s+)?RELEASE)?\s*;?',
     re.IGNORECASE,
 )
-_TRANSACTION_SAVEPOINT_RE = re.compile(
-    r'(?:SAVEPOINT|RELEASE\s+SAVEPOINT|ROLLBACK(?:\s+WORK)?\s+TO(?:\s+SAVEPOINT)?)\s+[^;]+\s*;?',
+_TABLE_DDL_RE = re.compile(
+    r'^(?:ALTER\s+(?:ONLINE\s+|OFFLINE\s+|IGNORE\s+)?TABLE'
+    r'|RENAME\s+TABLE'
+    r'|DROP\s+(?:DATABASE|SCHEMA|TABLE)'
+    r'|CREATE\s+(?:OR\s+REPLACE\s+)?TABLE'
+    r'|TRUNCATE)\b',
     re.IGNORECASE,
 )
 
 
+def _decode_sql_text(raw_query: str | bytes) -> str:
+    return raw_query.decode('utf-8', errors='replace') if isinstance(raw_query, bytes) else raw_query
+
+
 def _normalize_sql_query(raw_query: str | bytes) -> str:
     """Strip SQL comments while unwrapping MySQL and MariaDB executable comments."""
-    query = raw_query.decode('utf-8', errors='replace') if isinstance(raw_query, bytes) else raw_query
+    query = _decode_sql_text(raw_query)
     tokens = re.findall(r'`(?:``|[^`])*`|"(?:""|[^"])*"|/\*.*?\*/|--(?=\s)[^\r\n]*|\#[^\r\n]*|[\w$]+|[^\s]',
                         query, flags=re.DOTALL)
     return ' '.join(re.sub(r'/\*(?:M)?!\d*\s*(.*?)\*/', r'\1', token, flags=re.DOTALL)
@@ -1165,34 +1173,24 @@ def _normalize_sql_query(raw_query: str | bytes) -> str:
 
 def _is_transaction_start_query(raw_query: str | bytes) -> bool:
     """Return whether a QueryEvent begins a transaction."""
-    query = raw_query.decode('utf-8', errors='replace') if isinstance(raw_query, bytes) else raw_query
-    stripped = query.strip()
-    if stripped.upper() in _TRANSACTION_START_WORDS:
+    stripped = _decode_sql_text(raw_query).strip()
+    upper = stripped.upper()
+    if upper in _TRANSACTION_START_WORDS:
         return True
+    if upper in _TRANSACTION_END_WORDS:
+        return False
     return bool(_TRANSACTION_START_RE.fullmatch(_normalize_sql_query(stripped).strip()))
 
 
 def _is_transaction_end_query(raw_query: str | bytes) -> bool:
     """Return whether a QueryEvent ends a transaction via COMMIT or ROLLBACK."""
-    query = raw_query.decode('utf-8', errors='replace') if isinstance(raw_query, bytes) else raw_query
-    stripped = query.strip()
-    if stripped.upper() in _TRANSACTION_END_WORDS:
+    stripped = _decode_sql_text(raw_query).strip()
+    upper = stripped.upper()
+    if upper in _TRANSACTION_END_WORDS:
         return True
+    if upper in _TRANSACTION_START_WORDS:
+        return False
     return bool(_TRANSACTION_END_RE.fullmatch(_normalize_sql_query(stripped).strip()))
-
-
-def _is_transaction_control_query(raw_query: str | bytes) -> bool:
-    """Return whether a binlog QueryEvent is pure transaction control rather than DDL."""
-    query = raw_query.decode('utf-8', errors='replace') if isinstance(raw_query, bytes) else raw_query
-    stripped = query.strip()
-    if stripped.upper() in _TRANSACTION_CONTROL_WORDS:
-        return True
-    normalized = _normalize_sql_query(stripped).strip()
-    return bool(
-        _TRANSACTION_START_RE.fullmatch(normalized)
-        or _TRANSACTION_END_RE.fullmatch(normalized)
-        or _TRANSACTION_SAVEPOINT_RE.fullmatch(normalized)
-    )
 
 
 # Placeholder returned to mysql-replication 0.46 for unselected (schema, table) pairs so
@@ -1230,8 +1228,17 @@ def _selected_binlog_table_pairs(binlog_streams_map: dict[str, Any]) -> frozense
     return frozenset(pairs)
 
 
-def _install_file_transition_table_map_reset(reader: BinLogStreamReader) -> None:
-    """Clear reader.table_map whenever reader.log_file advances or the stream reconnects."""
+def _install_file_transition_table_map_reset(
+        reader: BinLogStreamReader,
+        cache: dict[tuple[str, str], tuple[int | None, list[dict[str, Any]]]] | None,
+        packet_state: dict[str, int | None],
+) -> None:
+    """Clear table_map on file transitions and clear table_map + metadata cache on reconnects.
+
+    Also records the 6-byte ``table_id`` from each incoming ``TABLE_MAP_EVENT`` packet so
+    ``cached_table_information`` refetches whenever a server assigns a new ``table_id`` after
+    DDL (including ``sql_log_bin=0``, ``binlog-do-db``-filtered, or replica-local DDL).
+    """
     last_file = reader.log_file
     last_stream_conn = getattr(reader, '_stream_connection', None)
 
@@ -1248,6 +1255,8 @@ def _install_file_transition_table_map_reset(reader: BinLogStreamReader) -> None
             return
         if last_stream_conn is not None and stream_conn is not last_stream_conn:
             reader.table_map.clear()
+            if cache is not None:
+                cache.clear()
         last_stream_conn = stream_conn
         read_packet = getattr(stream_conn, '_read_packet', None)
         if not callable(read_packet) or getattr(read_packet, '_pipelinewise_file_aware', False):
@@ -1256,7 +1265,14 @@ def _install_file_transition_table_map_reset(reader: BinLogStreamReader) -> None
         @wraps(read_packet)
         def file_aware_read_packet(*args, **kwargs):
             clear_if_file_changed()
-            return read_packet(*args, **kwargs)
+            pkt = read_packet(*args, **kwargs)
+            data = getattr(pkt, '_data', None)
+            if (isinstance(data, (bytes, bytearray)) and len(data) >= 26
+                    and data[0] == 0 and data[5] == BINLOG.TABLE_MAP_EVENT):
+                packet_state['table_id'] = int.from_bytes(data[20:26], 'little')
+            else:
+                packet_state['table_id'] = None
+            return pkt
 
         file_aware_read_packet._pipelinewise_file_aware = True
         stream_conn._read_packet = file_aware_read_packet
@@ -1278,7 +1294,10 @@ def _install_file_transition_table_map_reset(reader: BinLogStreamReader) -> None
     def file_aware_fetchone():
         wrap_stream_connection(getattr(reader, '_stream_connection', None))
         clear_if_file_changed()
-        event = original_fetchone()
+        try:
+            event = original_fetchone()
+        finally:
+            packet_state['table_id'] = None
         wrap_stream_connection(getattr(reader, '_stream_connection', None))
         clear_if_file_changed()
         return event
@@ -1290,19 +1309,24 @@ def _install_table_metadata_cache(
         reader: BinLogStreamReader,
         selected_tables: frozenset[tuple[str, str]] | None = None,
 ) -> BinLogStreamReader:
-    """Cache information_schema.columns results by (schema, table) across binlog rotations.
+    """Cache information_schema.columns results by (schema, table) and table_id across rotations.
 
     mysql-replication 0.46 clears ``reader.table_map`` on timestamped ROTATE_EVENTs so a server
     restart cannot reuse an in-memory ``table_id`` for another table, and ignores zero-timestamp
     file transitions. Keeping ``table_map`` resets intact (and clearing ``table_map`` at packet
-    boundaries on any binlog file transition) while memoizing selected ``(schema, table)`` lookups
-    and returning a non-empty placeholder for unselected ``(schema, table)`` pairs avoids querying
-    ``information_schema.columns`` on every binlog file or for unselected tables, without hiding
-    table-map identity updates or standalone row-event boundaries. Non-transaction QueryEvents
-    clear both the metadata cache and ``reader.table_map`` so mid-run DDL refreshes column metadata.
+    boundaries on every binlog file transition, plus clearing both ``table_map`` and the cache on
+    stream reconnects) while caching selected ``(schema, table)`` lookups keyed to their active
+    ``table_id`` avoids querying ``information_schema.columns`` on every binlog file or for
+    unselected tables. Any ``table_id`` change (including DDL not logged as a QueryEvent) or
+    table-altering DDL QueryEvent targeting a selected schema refreshes column metadata.
     """
-    if (not isinstance(reader, _REAL_BINLOG_STREAM_READER)
-            or not callable(getattr(type(reader), '_BinLogStreamReader__get_table_information', None))):
+    if not issubclass(type(reader), _REAL_BINLOG_STREAM_READER):
+        return reader
+    if not callable(getattr(type(reader), '_BinLogStreamReader__get_table_information', None)):
+        LOGGER.warning('Skipping tap-mysql binlog metadata cache: BinLogStreamReader metadata hook unavailable')
+        if not getattr(reader, '_pipelinewise_file_reset_installed', False):
+            _install_file_transition_table_map_reset(reader, None, {'table_id': None})
+            reader._pipelinewise_file_reset_installed = True
         return reader
     existing_selected = getattr(reader, '_table_metadata_selected', None)
     fetch_table_information = reader._BinLogStreamReader__get_table_information
@@ -1311,7 +1335,8 @@ def _install_table_metadata_cache(
             reader._table_metadata_selected = selected_tables
         return reader
 
-    cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    cache: dict[tuple[str, str], tuple[int | None, list[dict[str, Any]]]] = {}
+    packet_state: dict[str, int | None] = {'table_id': None}
     reader._table_metadata_selected = selected_tables
 
     @wraps(fetch_table_information)
@@ -1320,12 +1345,13 @@ def _install_table_metadata_cache(
         allowed = getattr(reader, '_table_metadata_selected', None)
         if allowed is not None and key not in allowed:
             return _UNSELECTED_TABLE_METADATA
+        table_id = packet_state['table_id']
         cached = cache.get(key)
-        if cached is not None:
-            return cached
+        if cached is not None and (table_id is None or cached[0] == table_id):
+            return cached[1]
         columns = fetch_table_information(schema, table)
         if columns:
-            cache[key] = columns
+            cache[key] = (table_id, columns)
         return columns
 
     cached_table_information._pipelinewise_table_metadata_cache = cache
@@ -1335,23 +1361,43 @@ def _install_table_metadata_cache(
     if ctl_connection is not None:
         ctl_connection._get_table_information = cached_table_information
 
-    _install_file_transition_table_map_reset(reader)
+    _install_file_transition_table_map_reset(reader, cache, packet_state)
+    reader._pipelinewise_file_reset_installed = True
     return reader
 
 
-def _invalidate_table_metadata_cache(reader: Any) -> None:
-    """Drop cached (schema, table) column definitions and retained table_map entries after DDL."""
+def _invalidate_table_metadata_for_query(reader: Any, event: QueryEvent, normalized_query: str) -> None:
+    """Evict cached metadata and table_map when a DDL QueryEvent may affect a selected schema."""
+    if not any(_TABLE_DDL_RE.match(stmt.strip()) for stmt in normalized_query.split(';')):
+        return
     cache = getattr(reader, '_table_metadata_cache', None)
-    if cache is not None:
-        cache.clear()
     table_map = getattr(reader, 'table_map', None)
+    allowed = getattr(reader, '_table_metadata_selected', None)
+    if allowed is not None:
+        selected_schemas = {schema for schema, _ in allowed}
+        event_schema = _decode_sql_text(event.schema) if event.schema else ''
+        if not event_schema:
+            affected_schemas = selected_schemas
+        else:
+            affected_schemas = {
+                schema for schema in selected_schemas
+                if schema == event_schema
+                or re.search(rf'(?<![\w$]){re.escape(schema)}(?![\w$])', normalized_query, re.IGNORECASE)
+            }
+        if not affected_schemas:
+            return
+        if cache is not None:
+            for key in [k for k in cache if k[0] in affected_schemas]:
+                del cache[key]
+    elif cache is not None:
+        cache.clear()
     if isinstance(table_map, dict):
         table_map.clear()
 
 
-def _reject_unsupported_query(event, streams, bookmarks, reader, transaction, engine):
+def _reject_unsupported_query(event, streams, bookmarks, reader, transaction, engine, normalized_query=None):
     """TRUNCATE has no row delete images and cannot be applied by the Singer target."""
-    query = _normalize_sql_query(event.query)
+    query = _normalize_sql_query(event.query) if normalized_query is None else normalized_query
     if not re.match(r'TRUNCATE\b', query, re.IGNORECASE):
         return
     identifier = r'(?:`(?:``|[^`])+`|"(?:""|[^"])+"|[\w$]+)'
@@ -1453,11 +1499,13 @@ def _run_binlog_sync(  # noqa: C901
                          binlog_event.__class__.__name__,
                          binlog_event.gtid)
         elif isinstance(binlog_event, QueryEvent):
-            _reject_unsupported_query(
-                binlog_event, binlog_streams_map, initial_bookmarks, reader,
-                _pending_gtid(checkpoint), config['engine'])
-            if not _is_transaction_control_query(binlog_event.query):
-                _invalidate_table_metadata_cache(reader)
+            stripped_query = _decode_sql_text(binlog_event.query).strip()
+            if stripped_query.upper() not in _TRANSACTION_CONTROL_WORDS:
+                normalized_query = _normalize_sql_query(stripped_query)
+                _reject_unsupported_query(
+                    binlog_event, binlog_streams_map, initial_bookmarks, reader,
+                    _pending_gtid(checkpoint), config['engine'], normalized_query=normalized_query)
+                _invalidate_table_metadata_for_query(reader, binlog_event, normalized_query)
         elif isinstance(binlog_event, NotImplementedEvent):
             if checkpoint.use_gtid and binlog_event.event_type == 34:
                 raise ValueError('GTID replication encountered an anonymous transaction; perform a full resync.')
@@ -1639,7 +1687,7 @@ def create_binlog_stream_reader(
         config: Dict,
         log_file: Optional[str],
         log_pos: Optional[int],
-        gtid_pos: Optional[str],
+        gtid_pos: Optional[str]
 ) -> BinLogStreamReader:
     """
     Create an instance of BinlogStreamReader with the right config

@@ -191,9 +191,9 @@ def test_binlog_rotation_reuses_cached_column_metadata_and_skips_unselected_pair
         _table_map_packet(12, 'db2', 'orders', 1, log_pos=180),
         _write_rows_packet(12, [888], log_pos=200),
         _rotate_packet('mysql-bin.000002', 4, log_pos=220),
-        # New table_ids after rotation/restart for selected and unselected tables.
-        _table_map_packet(99, 'db1', 'orders', 1, log_pos=260),
-        _write_rows_packet(99, [2], log_pos=280),
+        # Same table_id=10 for db1.orders across normal binlog rotation (no DDL or restart).
+        _table_map_packet(10, 'db1', 'orders', 1, log_pos=260),
+        _write_rows_packet(10, [2], log_pos=280),
         _table_map_packet(100, 'db2', 'customers', 1, log_pos=300),
         _write_rows_packet(100, [3], log_pos=320),
         _table_map_packet(101, 'db2', 'orders', 1, log_pos=340),
@@ -221,8 +221,9 @@ def test_binlog_rotation_reuses_cached_column_metadata_and_skips_unselected_pair
 
     records = [(msg.stream, msg.record['id']) for msg in emitted if isinstance(msg, RecordMessage)]
     assert records == [('db1-orders', 1), ('db1-orders', 2), ('db2-customers', 3)]
-    assert 10 not in reader.table_map
-    assert 99 in reader.table_map
+    assert 11 not in reader.table_map
+    assert 12 not in reader.table_map
+    assert 10 in reader.table_map
     assert calls == [('db1', 'orders'), ('db2', 'customers')]
     # Standalone unselected suffix at log_pos=360 still advances the file/position checkpoint.
     assert state['bookmarks']['db1-orders']['log_file'] == 'mysql-bin.000002'
@@ -263,7 +264,8 @@ def test_zero_timestamp_rotation_table_id_reuse_does_not_misattribute_rows():
     records = [(msg.stream, msg.record['id']) for msg in emitted if isinstance(msg, RecordMessage)]
     assert records == [('db-orders', 1), ('db-orders', 2)]
     assert reader.table_map[10].table == 'other'
-    assert calls == [('db', 'orders')]
+    # New table_id=11 after restart forces a fresh lookup instead of trusting pre-restart cache.
+    assert calls == [('db', 'orders'), ('db', 'orders')]
 
 
 def test_gtid_zero_timestamp_rotation_reused_table_id_clears_stale_schema():
@@ -408,19 +410,21 @@ def test_hyphenated_stream_id_collision_skips_unselected_rows_without_empty_reco
     assert state['bookmarks']['db-test-orders']['log_pos'] == 160
 
 
-def test_gtid_same_filename_stream_reconnect_clears_table_map():
+def test_gtid_same_filename_stream_reconnect_clears_table_map_and_cache():
     calls: list[tuple[str, str]] = []
     metadata_by_table = {('db', 'orders'): [_column('id', 1)]}
     first_conn = _FakeStreamConnection([
         _rotate_packet('mysql-bin.000001', 4, log_pos=4, timestamp=0),
+        _table_map_packet(20, 'db', 'orders', 1, log_pos=80),
         _table_map_packet(10, 'db', 'staging', 1, log_pos=100),
         _write_rows_packet(10, [1], log_pos=120),
     ])
-    # Failover target reuses the exact same binlog filename and assigns table_id=10 to selected db.orders.
+    # Failover target uses the exact same binlog filename, reuses table_id=10 for db.orders
+    # and reuses table_id=20 with a post-DDL schema from a rolling sql_log_bin=0 ALTER.
     second_conn = _FakeStreamConnection([
         _rotate_packet('mysql-bin.000001', 4, log_pos=4, timestamp=0),
-        _table_map_packet(10, 'db', 'orders', 1, log_pos=160),
-        _write_rows_packet(10, [55], log_pos=180),
+        _table_map_packet(10, 'db', 'orders', 2, log_pos=160),
+        _table_map_packet(20, 'db', 'orders', 2, log_pos=180),
         _eof_packet(),
     ])
     stream_conns = iter([first_conn, second_conn])
@@ -439,19 +443,41 @@ def test_gtid_same_filename_stream_reconnect_clears_table_map():
 
     reader._stream_connection = reader.pymysql_wrapper()
     reader._BinLogStreamReader__connected_stream = True
-    first_events = [reader.fetchone(), reader.fetchone()]
-    assert [e.table for e in first_events] == ['staging', 'staging']
-    assert calls == []
-
-    # Simulate GTID reconnect opening a fresh stream connection to a server with the same binlog name.
-    reader._stream_connection = reader.pymysql_wrapper()
-    reconnected_events = list(reader)
-    rows_events = [event for event in reconnected_events if hasattr(event, 'rows')]
-    assert len(rows_events) == 1
-    assert rows_events[0].table == 'orders'
-    assert [col.name for col in rows_events[0].columns] == ['id']
-    assert rows_events[0].rows == [{'values': {'id': 55}}]
+    first_events = [reader.fetchone(), reader.fetchone(), reader.fetchone()]
+    assert [e.table for e in first_events] == ['orders', 'staging', 'staging']
     assert calls == [('db', 'orders')]
+
+    # Simulate GTID failover to a promoted replica with an extra column and the same binlog name.
+    metadata_by_table[('db', 'orders')] = [_column('id', 1), _column('extra', 2)]
+    reader._stream_connection = reader.pymysql_wrapper()
+    list(reader)
+
+    assert [col.name for col in reader.table_map[10].columns] == ['id', 'extra']
+    assert [col.name for col in reader.table_map[20].columns] == ['id', 'extra']
+    assert calls == [('db', 'orders'), ('db', 'orders'), ('db', 'orders')]
+
+
+def test_new_table_id_without_ddl_query_event_refetches_metadata():
+    calls: list[tuple[str, str]] = []
+    metadata_by_table = {('db', 'orders'): [_column('id', 1)]}
+    packets = [
+        _table_map_packet(10, 'db', 'orders', 1, log_pos=100),
+        _rotate_packet('mysql-bin.000002', 4, log_pos=140),
+        # No QueryEvent logged (e.g. sql_log_bin=0 or binlog-do-db), but table_id changed to 11.
+        _table_map_packet(11, 'db', 'orders', 2, log_pos=180),
+        _eof_packet(),
+    ]
+    reader = _make_reader(
+        packets, metadata_by_table, calls, selected_tables=frozenset({('db', 'orders')}),
+    )
+
+    first_event = reader.fetchone()
+    assert [col.name for col in first_event.columns] == ['id']
+    metadata_by_table[('db', 'orders')] = [_column('id', 1), _column('extra', 2)]
+    list(reader)
+
+    assert [col.name for col in reader.table_map[11].columns] == ['id', 'extra']
+    assert calls == [('db', 'orders'), ('db', 'orders')]
 
 
 def test_same_table_name_in_different_schemas_uses_separate_cache_entries():
@@ -464,8 +490,8 @@ def test_same_table_name_in_different_schemas_uses_separate_cache_entries():
         _table_map_packet(10, 'db1', 'orders', 1, log_pos=100),
         _table_map_packet(11, 'db2', 'orders', 1, log_pos=150),
         _rotate_packet('mysql-bin.000002', 4, log_pos=200),
-        _table_map_packet(20, 'db1', 'orders', 1, log_pos=300),
-        _table_map_packet(21, 'db2', 'orders', 1, log_pos=350),
+        _table_map_packet(10, 'db1', 'orders', 1, log_pos=300),
+        _table_map_packet(11, 'db2', 'orders', 1, log_pos=350),
         _eof_packet(),
     ]
     reader = _make_reader(
@@ -474,8 +500,8 @@ def test_same_table_name_in_different_schemas_uses_separate_cache_entries():
 
     list(reader)
 
-    assert [col.name for col in reader.table_map[20].columns] == ['id']
-    assert [col.name for col in reader.table_map[21].columns] == ['order_key']
+    assert [col.name for col in reader.table_map[10].columns] == ['id']
+    assert [col.name for col in reader.table_map[11].columns] == ['order_key']
     assert calls == [('db1', 'orders'), ('db2', 'orders')]
 
 
@@ -484,7 +510,7 @@ def test_same_table_name_in_different_schemas_uses_separate_cache_entries():
     '/*!50000 ALTER TABLE orders ADD COLUMN extra INT */',
     'BEGIN; ALTER TABLE orders ADD COLUMN extra INT',
 ])
-def test_ddl_query_event_invalidates_cache_while_transaction_control_preserves_it(ddl_query: str):
+def test_ddl_query_event_invalidates_cache_while_non_table_and_unselected_queries_preserve_it(ddl_query: str):
     calls: list[tuple[str, str]] = []
     metadata_by_table = {
         ('db', 'orders'): [_column('id', 1)],
@@ -498,11 +524,17 @@ def test_ddl_query_event_invalidates_cache_while_transaction_control_preserves_i
         _query_packet('COMMIT AND NO CHAIN /* app */', log_pos=180),
         _query_packet('BEGIN WORK;', log_pos=190),
         _query_packet('ROLLBACK WORK AND CHAIN;', log_pos=200),
+        # Non-table administrative queries and unselected-schema DDL must not evict selected cache.
+        _query_packet('GRANT SELECT ON db.* TO app_ro', schema='db', log_pos=205),
+        _query_packet('FLUSH TABLES', schema='db', log_pos=208),
+        _query_packet('ANALYZE TABLE orders', schema='db', log_pos=210),
+        _query_packet('DROP TEMPORARY TABLE IF EXISTS tmp_work', schema='db', log_pos=212),
+        _query_packet('ALTER TABLE unrelated ADD COLUMN y INT', schema='other_db', log_pos=215),
         _rotate_packet('mysql-bin.000002', 4, log_pos=220),
-        _table_map_packet(11, 'db', 'orders', 1, log_pos=240),
-        _query_packet(ddl_query, log_pos=260),
+        _table_map_packet(10, 'db', 'orders', 1, log_pos=240),
+        _query_packet(ddl_query, schema='db', log_pos=260),
         _query_packet('BEGIN', log_pos=270),
-        _table_map_packet(12, 'db', 'orders', 2, log_pos=280),
+        _table_map_packet(10, 'db', 'orders', 2, log_pos=280),
         _query_packet('COMMIT RELEASE', log_pos=300),
         _eof_packet(),
     ]
@@ -528,10 +560,59 @@ def test_ddl_query_event_invalidates_cache_while_transaction_control_preserves_i
     with patch.object(binlog.singer, 'write_message'):
         binlog._run_binlog_sync(None, reader, streams, state, config, 'mysql-bin.000002', 300)
 
-    assert [col.name for col in reader.table_map[12].columns] == ['id', 'extra']
+    assert [col.name for col in reader.table_map[10].columns] == ['id', 'extra']
     assert calls == [('db', 'orders'), ('db', 'orders')]
     assert state['bookmarks']['db-orders']['log_file'] == 'mysql-bin.000002'
     assert state['bookmarks']['db-orders']['log_pos'] == 300
+
+
+def test_cross_schema_ddl_evicts_only_targeted_selected_schema():
+    calls: list[tuple[str, str]] = []
+    metadata_by_table = {
+        ('db1', 'orders'): [_column('id', 1)],
+        ('db2', 'customers'): [_column('id', 1)],
+    }
+    packets = [
+        _table_map_packet(10, 'db1', 'orders', 1, log_pos=100),
+        _table_map_packet(11, 'db2', 'customers', 1, log_pos=120),
+        # Default database is unselected other_db, but statement alters selected db1.orders.
+        _query_packet('ALTER TABLE db1.orders ADD COLUMN extra INT', schema='other_db', log_pos=140),
+        _table_map_packet(10, 'db1', 'orders', 2, log_pos=160),
+        _table_map_packet(11, 'db2', 'customers', 1, log_pos=180),
+        _eof_packet(),
+    ]
+    entry_orders = _stream_entry('db1', 'orders')
+    entry_customers = _stream_entry('db2', 'customers')
+    streams = {
+        'db1-orders': {'catalog_entry': entry_orders, 'desired_columns': set(entry_orders.schema.properties)},
+        'db2-customers': {'catalog_entry': entry_customers, 'desired_columns': set(entry_customers.schema.properties)},
+    }
+    state = {'bookmarks': {
+        sid: {'log_file': 'mysql-bin.000001', 'log_pos': 4, 'version': 1} for sid in streams
+    }}
+    reader = _make_reader(
+        packets, metadata_by_table, calls, selected_tables=binlog._selected_binlog_table_pairs(streams),
+    )
+
+    original_fetchone = reader.fetchone
+
+    def advancing_fetchone():
+        event = original_fetchone()
+        if isinstance(event, QueryEvent):
+            metadata_by_table[('db1', 'orders')] = [_column('id', 1), _column('extra', 2)]
+        return event
+
+    reader.fetchone = advancing_fetchone
+
+    with patch.object(binlog.singer, 'write_message'):
+        binlog._run_binlog_sync(
+            None, reader, streams, state, {'engine': 'mariadb', 'use_gtid': False}, 'mysql-bin.000001', 180,
+        )
+
+    assert [col.name for col in reader.table_map[10].columns] == ['id', 'extra']
+    assert [col.name for col in reader.table_map[11].columns] == ['id']
+    # db1.orders refetched once; db2.customers stayed cached across the db1 DDL.
+    assert calls == [('db1', 'orders'), ('db2', 'customers'), ('db1', 'orders')]
 
 
 def test_empty_metadata_lookup_is_not_cached():

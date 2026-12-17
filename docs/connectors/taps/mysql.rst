@@ -199,13 +199,14 @@ Operational notes
   recognize. It still reads the statement and continues. No server setting
   change is needed.
 - LOG_BASED replication skips ``information_schema.columns`` lookups for
-  unselected ``(schema, table)`` pairs while keeping table-map identity updates
-  and standalone statement boundaries intact. For selected tables, it caches
-  ``information_schema.columns`` results per ``(schema, table)`` across binlog
-  rotations for the run while clearing ``table_id`` mappings on every binlog
-  file transition. Any non-transaction ``QueryEvent`` (such as ``ALTER TABLE``)
-  clears the cache so mid-run DDL refreshes column metadata. No server setting
-  change is needed.
+  unselected ``(schema, table)`` pairs. Table-map identity updates and
+  standalone statement boundaries remain intact. For selected tables, the
+  reader caches column metadata per ``(schema, table)`` and active
+  ``table_id`` across binlog rotations for the run. Every binlog file
+  transition clears ``table_id`` mappings. Stream reconnects and table DDL
+  affecting a selected schema clear both ``table_id`` mappings and cached
+  metadata. Any new ``table_id`` also forces a fresh metadata lookup. No server
+  setting change is needed.
 - PipelineWise retries a lost file/position connection twice from
   target-acknowledged state, waiting 30 seconds before the second attempt and
   60 seconds before the third. Recoverable disconnects log warnings; a
