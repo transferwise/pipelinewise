@@ -139,15 +139,19 @@ def _make_reader(
     metadata_by_table: dict[tuple[str, str], list[dict[str, object]]],
     calls: list[tuple[str, str]],
     selected_tables: frozenset[tuple[str, str]] | None = None,
+    use_gtid: bool = False,
 ):
     def fake_wrapper(**kwargs):
         if kwargs.get('db') == 'information_schema':
             return _FakeControlConnection(metadata_by_table, calls)
         raise AssertionError('Stream connection should be injected in unit tests')
 
-    config = {'engine': 'mariadb', 'use_gtid': False, 'server_id': 123}
+    config = {'engine': 'mariadb', 'use_gtid': use_gtid, 'server_id': 123}
     with patch.object(binlog, 'make_connection_wrapper', return_value=fake_wrapper):
-        reader = binlog.create_binlog_stream_reader(config, 'mysql-bin.000001', 4, None)
+        if use_gtid:
+            reader = binlog.create_binlog_stream_reader(config, None, None, '0-1-1')
+        else:
+            reader = binlog.create_binlog_stream_reader(config, 'mysql-bin.000001', 4, None)
     if selected_tables is not None:
         binlog._install_table_metadata_cache(reader, selected_tables)
     reader._stream_connection = _FakeStreamConnection(packets)
@@ -260,6 +264,42 @@ def test_zero_timestamp_rotation_table_id_reuse_does_not_misattribute_rows():
     assert records == [('db-orders', 1), ('db-orders', 2)]
     assert reader.table_map[10].table == 'other'
     assert calls == [('db', 'orders')]
+
+
+def test_gtid_zero_timestamp_rotation_reused_table_id_clears_stale_schema():
+    calls: list[tuple[str, str]] = []
+    metadata_by_table = {
+        ('db', 'orders'): [_column('id', 1)],
+        ('db', 'customers'): [_column('customer_id', 1)],
+    }
+    packets = [
+        _rotate_packet('mysql-bin.000001', 4, log_pos=4, timestamp=0),
+        _table_map_packet(10, 'db', 'orders', 1, log_pos=100),
+        # Timestamped rotation rebinds reader.table_map = {}; verify re-wrapping still protects
+        # a subsequent zero-timestamp ROTATE_EVENT consumed inside fetchone() in GTID mode.
+        _rotate_packet('mysql-bin.000002', 4, log_pos=120),
+        _table_map_packet(10, 'db', 'orders', 1, log_pos=140),
+        _rotate_packet('mysql-bin.000003', 4, log_pos=160, timestamp=0),
+        _table_map_packet(10, 'db', 'customers', 1, log_pos=180),
+        _write_rows_packet(10, [42], log_pos=200),
+        _eof_packet(),
+    ]
+    reader = _make_reader(
+        packets,
+        metadata_by_table,
+        calls,
+        selected_tables=frozenset({('db', 'orders'), ('db', 'customers')}),
+        use_gtid=True,
+    )
+
+    events = list(reader)
+
+    rows_events = [event for event in events if hasattr(event, 'rows')]
+    assert len(rows_events) == 1
+    assert rows_events[0].table == 'customers'
+    assert [col.name for col in rows_events[0].columns] == ['customer_id']
+    assert rows_events[0].rows == [{'values': {'customer_id': 42}}]
+    assert calls == [('db', 'orders'), ('db', 'customers')]
 
 
 def test_same_table_name_in_different_schemas_uses_separate_cache_entries():

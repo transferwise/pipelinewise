@@ -1213,6 +1213,56 @@ _UNSELECTED_TABLE_METADATA = ({
 },)
 
 
+class _FileScopedTableMap(dict):
+    """Clear stale table_id entries whenever reader.log_file advances.
+
+    mysql-replication 0.46 retains ``table_map`` across zero-timestamp artificial
+    ROTATE_EVENTs, and in GTID mode consumes RotateEvent inside ``fetchone()``
+    before returning the next event. Checking ``reader.log_file`` on every map
+    access ensures a reused ``table_id`` in the new file never inherits the
+    previous file's column schema.
+    """
+
+    def __init__(self, reader: BinLogStreamReader, initial: dict[Any, Any] | None = None):
+        super().__init__(initial or {})
+        self._reader = reader
+        self._log_file = reader.log_file
+
+    def _reset_if_rotated(self) -> None:
+        current = self._reader.log_file
+        if self._log_file is not None and current != self._log_file:
+            super().clear()
+        self._log_file = current
+
+    def __contains__(self, key: Any) -> bool:
+        self._reset_if_rotated()
+        return super().__contains__(key)
+
+    def __getitem__(self, key: Any) -> Any:
+        self._reset_if_rotated()
+        return super().__getitem__(key)
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        self._reset_if_rotated()
+        return super().get(key, default)
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        self._reset_if_rotated()
+        super().__setitem__(key, value)
+
+    def __len__(self) -> int:
+        self._reset_if_rotated()
+        return super().__len__()
+
+    def __iter__(self):
+        self._reset_if_rotated()
+        return super().__iter__()
+
+    def __bool__(self) -> bool:
+        self._reset_if_rotated()
+        return super().__bool__()
+
+
 def _selected_binlog_table_pairs(binlog_streams_map: dict[str, Any]) -> frozenset[tuple[str, str]] | None:
     """Return exact (schema, table) pairs for selected LOG_BASED streams, if available."""
     pairs = frozenset(
@@ -1274,19 +1324,20 @@ def _install_table_metadata_cache(
     if ctl_connection is not None:
         ctl_connection._get_table_information = cached_table_information
 
+    reader.table_map = _FileScopedTableMap(reader, reader.table_map)
     original_fetchone = reader.fetchone
 
     @wraps(original_fetchone)
     def file_aware_fetchone():
-        previous_file = reader.log_file
+        if not isinstance(reader.table_map, _FileScopedTableMap):
+            reader.table_map = _FileScopedTableMap(reader, reader.table_map)
         event = original_fetchone()
-        # mysql-replication 0.46 retains table_map across zero-timestamp artificial ROTATE_EVENTs;
-        # a file transition after a server restart can reuse table_ids for different tables.
-        if previous_file is not None and reader.log_file != previous_file:
-            current_table = reader.table_map.get(event.table_id) if isinstance(event, TableMapEvent) else None
-            reader.table_map.clear()
-            if current_table is not None:
-                reader.table_map[event.table_id] = current_table
+        if not isinstance(reader.table_map, _FileScopedTableMap):
+            # A timestamped ROTATE_EVENT rebound reader.table_map = {}; re-wrap it so
+            # subsequent zero-timestamp transitions stay protected.
+            reader.table_map = _FileScopedTableMap(reader, reader.table_map)
+        else:
+            reader.table_map._reset_if_rotated()
         return event
 
     reader.fetchone = file_aware_fetchone
