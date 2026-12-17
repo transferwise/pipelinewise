@@ -1085,7 +1085,7 @@ class _BinlogCheckpoint:
         self.standalone = False
         self.in_transaction = False
 
-    def observe(self, event):
+    def observe(self, event, normalized_query=None):
         """Advance a GTID only after its complete transaction was emitted."""
         if isinstance(event, XAPrepareEvent) or (
                 isinstance(event, QueryEvent) and event.query.strip().upper().startswith('XA ')):
@@ -1097,7 +1097,7 @@ class _BinlogCheckpoint:
             self.in_transaction = isinstance(event, MariadbGtidEvent) and not self.standalone
             return
         starts_without_gtid = isinstance(event, TableMapEvent) or (
-            isinstance(event, QueryEvent) and _is_transaction_start_query(event.query))
+            isinstance(event, QueryEvent) and _is_transaction_start_query(event.query, normalized_query))
         if starts_without_gtid and self.pending is None:
             if self.use_gtid:
                 raise ValueError('GTID replication encountered a transaction without a GTID marker; '
@@ -1109,11 +1109,11 @@ class _BinlogCheckpoint:
 
         completed = isinstance(event, XidEvent)
         if isinstance(event, QueryEvent):
-            if _is_transaction_start_query(event.query):
+            if _is_transaction_start_query(event.query, normalized_query):
                 self.in_transaction = True
                 self.standalone = False
             else:
-                completed = _is_transaction_end_query(event.query) or not self.in_transaction
+                completed = _is_transaction_end_query(event.query, normalized_query) or not self.in_transaction
         elif self.standalone and isinstance(event, (WriteRowsEvent, UpdateRowsEvent, DeleteRowsEvent)):
             completed = bool(event.flags & 1)
 
@@ -1147,8 +1147,18 @@ _TRANSACTION_END_RE = re.compile(
     r'(?:COMMIT|ROLLBACK)(?:\s+WORK)?(?:\s+AND(?:\s+NO)?\s+CHAIN)?(?:\s+(?:NO\s+)?RELEASE)?\s*;?',
     re.IGNORECASE,
 )
+_SQL_IDENTIFIER = r'(?:`(?:``|[^`])+`|"(?:""|[^"])+"|[\w$]+)'
+_QUALIFIED_SQL_IDENTIFIER_RE = re.compile(rf'({_SQL_IDENTIFIER})\s*\.\s*({_SQL_IDENTIFIER})')
+_DROP_SCHEMA_RE = re.compile(
+    rf'^DROP\s+(?:DATABASE|SCHEMA)\s+(?:IF\s+EXISTS\s+)?({_SQL_IDENTIFIER})', re.IGNORECASE)
+_SINGLE_TABLE_DDL_TARGET_RE = re.compile(
+    rf'^(?:ALTER\s+(?:(?:ONLINE|OFFLINE|IGNORE|NOWAIT|WAIT\s+\d+)\s+)*TABLE'
+    rf'|CREATE\s+(?:OR\s+REPLACE\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?'
+    rf'|TRUNCATE(?:\s+TABLE)?)\s+({_SQL_IDENTIFIER})(?:\s*\.\s*({_SQL_IDENTIFIER}))?',
+    re.IGNORECASE,
+)
 _TABLE_DDL_RE = re.compile(
-    r'^(?:ALTER\s+(?:ONLINE\s+|OFFLINE\s+|IGNORE\s+)?TABLE'
+    r'^(?:ALTER\s+(?:(?:ONLINE|OFFLINE|IGNORE|NOWAIT|WAIT\s+\d+)\s+)*TABLE'
     r'|RENAME\s+TABLE'
     r'|DROP\s+(?:DATABASE|SCHEMA|TABLE)'
     r'|CREATE\s+(?:OR\s+REPLACE\s+)?TABLE'
@@ -1161,6 +1171,10 @@ def _decode_sql_text(raw_query: str | bytes) -> str:
     return raw_query.decode('utf-8', errors='replace') if isinstance(raw_query, bytes) else raw_query
 
 
+def _unescape_sql_identifier(token: str) -> str:
+    return token[1:-1].replace(token[0] * 2, token[0]) if token and token.startswith(('`', '"')) else token
+
+
 def _normalize_sql_query(raw_query: str | bytes) -> str:
     """Strip SQL comments while unwrapping MySQL and MariaDB executable comments."""
     query = _decode_sql_text(raw_query)
@@ -1171,7 +1185,7 @@ def _normalize_sql_query(raw_query: str | bytes) -> str:
                         not token.startswith('/*') or re.match(r'/\*(?:M)?!', token)))
 
 
-def _is_transaction_start_query(raw_query: str | bytes) -> bool:
+def _is_transaction_start_query(raw_query: str | bytes, normalized_query: str | None = None) -> bool:
     """Return whether a QueryEvent begins a transaction."""
     stripped = _decode_sql_text(raw_query).strip()
     upper = stripped.upper()
@@ -1179,10 +1193,11 @@ def _is_transaction_start_query(raw_query: str | bytes) -> bool:
         return True
     if upper in _TRANSACTION_END_WORDS:
         return False
-    return bool(_TRANSACTION_START_RE.fullmatch(_normalize_sql_query(stripped).strip()))
+    normalized = _normalize_sql_query(stripped) if normalized_query is None else normalized_query
+    return bool(_TRANSACTION_START_RE.fullmatch(normalized.strip()))
 
 
-def _is_transaction_end_query(raw_query: str | bytes) -> bool:
+def _is_transaction_end_query(raw_query: str | bytes, normalized_query: str | None = None) -> bool:
     """Return whether a QueryEvent ends a transaction via COMMIT or ROLLBACK."""
     stripped = _decode_sql_text(raw_query).strip()
     upper = stripped.upper()
@@ -1190,7 +1205,8 @@ def _is_transaction_end_query(raw_query: str | bytes) -> bool:
         return True
     if upper in _TRANSACTION_START_WORDS:
         return False
-    return bool(_TRANSACTION_END_RE.fullmatch(_normalize_sql_query(stripped).strip()))
+    normalized = _normalize_sql_query(stripped) if normalized_query is None else normalized_query
+    return bool(_TRANSACTION_END_RE.fullmatch(normalized.strip()))
 
 
 # Placeholder returned to mysql-replication 0.46 for unselected (schema, table) pairs so
@@ -1228,6 +1244,29 @@ def _selected_binlog_table_pairs(binlog_streams_map: dict[str, Any]) -> frozense
     return frozenset(pairs)
 
 
+def _extract_table_map_id(pkt: Any) -> int | None:
+    """Return the 6-byte table_id from a TABLE_MAP_EVENT packet, or None for other packets."""
+    data = getattr(pkt, '_data', None)
+    if (isinstance(data, (bytes, bytearray)) and len(data) >= 26
+            and data[0] == 0 and data[5] == BINLOG.TABLE_MAP_EVENT):
+        return int.from_bytes(data[20:26], 'little')
+    return None
+
+
+def _reset_ctl_connection(reader: BinLogStreamReader) -> None:
+    """Close and disconnect the metadata control connection so failover reconnects cleanly."""
+    if not getattr(reader, '_BinLogStreamReader__connected_ctl', False):
+        return
+    ctl_conn = getattr(reader, '_ctl_connection', None)
+    if ctl_conn is not None:
+        ctl_conn._get_table_information = None
+        try:
+            ctl_conn.close()
+        except Exception:
+            pass
+    reader._BinLogStreamReader__connected_ctl = False
+
+
 def _install_file_transition_table_map_reset(
         reader: BinLogStreamReader,
         cache: dict[tuple[str, str], tuple[int | None, list[dict[str, Any]]]] | None,
@@ -1257,6 +1296,7 @@ def _install_file_transition_table_map_reset(
             reader.table_map.clear()
             if cache is not None:
                 cache.clear()
+            _reset_ctl_connection(reader)
         last_stream_conn = stream_conn
         read_packet = getattr(stream_conn, '_read_packet', None)
         if not callable(read_packet) or getattr(read_packet, '_pipelinewise_file_aware', False):
@@ -1266,12 +1306,7 @@ def _install_file_transition_table_map_reset(
         def file_aware_read_packet(*args, **kwargs):
             clear_if_file_changed()
             pkt = read_packet(*args, **kwargs)
-            data = getattr(pkt, '_data', None)
-            if (isinstance(data, (bytes, bytearray)) and len(data) >= 26
-                    and data[0] == 0 and data[5] == BINLOG.TABLE_MAP_EVENT):
-                packet_state['table_id'] = int.from_bytes(data[20:26], 'little')
-            else:
-                packet_state['table_id'] = None
+            packet_state['table_id'] = _extract_table_map_id(pkt)
             return pkt
 
         file_aware_read_packet._pipelinewise_file_aware = True
@@ -1366,9 +1401,45 @@ def _install_table_metadata_cache(
     return reader
 
 
+def _ddl_affected_schemas(
+        event_schema: str, ddl_statements: list[str], selected_schemas: set[str],
+) -> set[str]:
+    """Return selected schemas that may be affected by the given DDL statements."""
+    selected_by_fold = {schema.casefold(): schema for schema in selected_schemas}
+    affected: set[str] = set()
+    has_unqualified = False
+
+    for stmt in ddl_statements:
+        drop_match = _DROP_SCHEMA_RE.match(stmt)
+        if drop_match:
+            target = _unescape_sql_identifier(drop_match.group(1)).casefold()
+            if target in selected_by_fold:
+                affected.add(selected_by_fold[target])
+            continue
+        single_match = _SINGLE_TABLE_DDL_TARGET_RE.match(stmt)
+        if single_match and single_match.group(2):
+            target = _unescape_sql_identifier(single_match.group(1)).casefold()
+            if target in selected_by_fold:
+                affected.add(selected_by_fold[target])
+            continue
+        has_unqualified = True
+        for qualifier, _ in _QUALIFIED_SQL_IDENTIFIER_RE.findall(stmt):
+            target = _unescape_sql_identifier(qualifier).casefold()
+            if target in selected_by_fold:
+                affected.add(selected_by_fold[target])
+
+    if has_unqualified:
+        if not event_schema:
+            return set(selected_schemas)
+        if event_schema.casefold() in selected_by_fold:
+            affected.add(selected_by_fold[event_schema.casefold()])
+    return affected
+
+
 def _invalidate_table_metadata_for_query(reader: Any, event: QueryEvent, normalized_query: str) -> None:
     """Evict cached metadata and table_map when a DDL QueryEvent may affect a selected schema."""
-    if not any(_TABLE_DDL_RE.match(stmt.strip()) for stmt in normalized_query.split(';')):
+    ddl_statements = [stmt.strip() for stmt in normalized_query.split(';') if _TABLE_DDL_RE.match(stmt.strip())]
+    if not ddl_statements:
         return
     cache = getattr(reader, '_table_metadata_cache', None)
     table_map = getattr(reader, 'table_map', None)
@@ -1376,14 +1447,7 @@ def _invalidate_table_metadata_for_query(reader: Any, event: QueryEvent, normali
     if allowed is not None:
         selected_schemas = {schema for schema, _ in allowed}
         event_schema = _decode_sql_text(event.schema) if event.schema else ''
-        if not event_schema:
-            affected_schemas = selected_schemas
-        else:
-            affected_schemas = {
-                schema for schema in selected_schemas
-                if schema == event_schema
-                or re.search(rf'(?<![\w$]){re.escape(schema)}(?![\w$])', normalized_query, re.IGNORECASE)
-            }
+        affected_schemas = _ddl_affected_schemas(event_schema, ddl_statements, selected_schemas)
         if not affected_schemas:
             return
         if cache is not None:
@@ -1400,14 +1464,11 @@ def _reject_unsupported_query(event, streams, bookmarks, reader, transaction, en
     query = _normalize_sql_query(event.query) if normalized_query is None else normalized_query
     if not re.match(r'TRUNCATE\b', query, re.IGNORECASE):
         return
-    identifier = r'(?:`(?:``|[^`])+`|"(?:""|[^"])+"|[\w$]+)'
     matched = re.match(
-        rf'TRUNCATE\s+(?:TABLE\s+)?({identifier})(?:\s*\.\s*({identifier}))?', query, re.IGNORECASE)
+        rf'TRUNCATE\s+(?:TABLE\s+)?({_SQL_IDENTIFIER})(?:\s*\.\s*({_SQL_IDENTIFIER}))?', query, re.IGNORECASE)
     schema = event.schema.decode('utf-8') if isinstance(event.schema, bytes) else event.schema
     if matched:
-        first, second = [value[1:-1].replace(value[0] * 2, value[0])
-                         if value and value.startswith(('`', '"')) else value
-                         for value in matched.groups()]
+        first, second = [_unescape_sql_identifier(value) if value else value for value in matched.groups()]
         database, table = (first, second) if second else (schema, first)
         stream_id = common.generate_tap_stream_id(database, table)
         # Case-equivalent names may address the selected table on lower_case_table_names sources.
@@ -1489,6 +1550,7 @@ def _run_binlog_sync(  # noqa: C901
 
             break
 
+        normalized_query = None
         if isinstance(binlog_event, RotateEvent):
             LOGGER.debug('RotateEvent: log_file=%s, log_pos=%d',
                          binlog_event.next_binlog,
@@ -1641,7 +1703,7 @@ def _run_binlog_sync(  # noqa: C901
                                  binlog_event.schema,
                                  binlog_event.table)
 
-        checkpoint.observe(binlog_event)
+        checkpoint.observe(binlog_event, normalized_query=normalized_query)
         gtid_pos = checkpoint.position
 
         if checkpoint.pending is None:

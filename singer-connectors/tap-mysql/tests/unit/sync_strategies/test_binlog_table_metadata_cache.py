@@ -115,12 +115,13 @@ class _FakeControlConnection:
     def __init__(self, metadata_by_table: dict[tuple[str, str], list[dict[str, object]]], calls: list[tuple[str, str]]):
         self._metadata_by_table = metadata_by_table
         self._calls = calls
+        self.closed = False
 
     def cursor(self) -> _FakeControlCursor:
         return _FakeControlCursor(self._metadata_by_table, self._calls)
 
     def close(self) -> None:
-        pass
+        self.closed = True
 
 
 class _FakeStreamConnection:
@@ -410,9 +411,12 @@ def test_hyphenated_stream_id_collision_skips_unselected_rows_without_empty_reco
     assert state['bookmarks']['db-test-orders']['log_pos'] == 160
 
 
-def test_gtid_same_filename_stream_reconnect_clears_table_map_and_cache():
-    calls: list[tuple[str, str]] = []
-    metadata_by_table = {('db', 'orders'): [_column('id', 1)]}
+def test_gtid_same_filename_stream_reconnect_clears_table_map_cache_and_ctl_connection():
+    old_calls: list[tuple[str, str]] = []
+    new_calls: list[tuple[str, str]] = []
+    old_ctl = _FakeControlConnection({('db', 'orders'): [_column('id', 1)]}, old_calls)
+    new_ctl = _FakeControlConnection({('db', 'orders'): [_column('id', 1), _column('extra', 2)]}, new_calls)
+    ctl_conns = iter([old_ctl, new_ctl])
     first_conn = _FakeStreamConnection([
         _rotate_packet('mysql-bin.000001', 4, log_pos=4, timestamp=0),
         _table_map_packet(20, 'db', 'orders', 1, log_pos=80),
@@ -431,7 +435,7 @@ def test_gtid_same_filename_stream_reconnect_clears_table_map_and_cache():
 
     def fake_wrapper(**kwargs):
         if kwargs.get('db') == 'information_schema':
-            return _FakeControlConnection(metadata_by_table, calls)
+            return next(ctl_conns)
         return next(stream_conns)
 
     entry = _stream_entry('db', 'orders')
@@ -445,16 +449,18 @@ def test_gtid_same_filename_stream_reconnect_clears_table_map_and_cache():
     reader._BinLogStreamReader__connected_stream = True
     first_events = [reader.fetchone(), reader.fetchone(), reader.fetchone()]
     assert [e.table for e in first_events] == ['orders', 'staging', 'staging']
-    assert calls == [('db', 'orders')]
+    assert old_calls == [('db', 'orders')]
+    assert old_ctl.closed is False
 
-    # Simulate GTID failover to a promoted replica with an extra column and the same binlog name.
-    metadata_by_table[('db', 'orders')] = [_column('id', 1), _column('extra', 2)]
+    # Simulate GTID failover to a promoted replica while old_ctl is still reachable.
     reader._stream_connection = reader.pymysql_wrapper()
+    assert old_ctl.closed is True
     list(reader)
 
     assert [col.name for col in reader.table_map[10].columns] == ['id', 'extra']
     assert [col.name for col in reader.table_map[20].columns] == ['id', 'extra']
-    assert calls == [('db', 'orders'), ('db', 'orders'), ('db', 'orders')]
+    assert old_calls == [('db', 'orders')]
+    assert new_calls == [('db', 'orders'), ('db', 'orders')]
 
 
 def test_new_table_id_without_ddl_query_event_refetches_metadata():
@@ -507,6 +513,7 @@ def test_same_table_name_in_different_schemas_uses_separate_cache_entries():
 
 @pytest.mark.parametrize('ddl_query', [
     'ALTER TABLE orders ADD COLUMN extra INT',
+    'ALTER ONLINE IGNORE TABLE orders ADD COLUMN extra INT',
     '/*!50000 ALTER TABLE orders ADD COLUMN extra INT */',
     'BEGIN; ALTER TABLE orders ADD COLUMN extra INT',
 ])
@@ -530,6 +537,7 @@ def test_ddl_query_event_invalidates_cache_while_non_table_and_unselected_querie
         _query_packet('ANALYZE TABLE orders', schema='db', log_pos=210),
         _query_packet('DROP TEMPORARY TABLE IF EXISTS tmp_work', schema='db', log_pos=212),
         _query_packet('ALTER TABLE unrelated ADD COLUMN y INT', schema='other_db', log_pos=215),
+        _query_packet('ALTER TABLE other_db.orders ADD COLUMN y INT', schema='db', log_pos=217),
         _rotate_packet('mysql-bin.000002', 4, log_pos=220),
         _table_map_packet(10, 'db', 'orders', 1, log_pos=240),
         _query_packet(ddl_query, schema='db', log_pos=260),
@@ -613,6 +621,56 @@ def test_cross_schema_ddl_evicts_only_targeted_selected_schema():
     assert [col.name for col in reader.table_map[11].columns] == ['id']
     # db1.orders refetched once; db2.customers stayed cached across the db1 DDL.
     assert calls == [('db1', 'orders'), ('db2', 'customers'), ('db1', 'orders')]
+
+
+def test_quoted_escaped_schema_ddl_evicts_matching_schema_and_ignores_table_name_collisions():
+    calls: list[tuple[str, str]] = []
+    metadata_by_table = {
+        ('db`one', 'items'): [_column('id', 1)],
+        ('orders', 'items'): [_column('id', 1)],
+    }
+    packets = [
+        _table_map_packet(10, 'db`one', 'items', 1, log_pos=100),
+        _table_map_packet(11, 'orders', 'items', 1, log_pos=120),
+        # Table name 'orders' in unselected other_db must not evict selected schema 'orders'.
+        _query_packet('ALTER TABLE other_db.orders ADD COLUMN x INT', schema='', log_pos=140),
+        # Backtick-escaped schema qualifier must match selected schema "db`one".
+        _query_packet('ALTER TABLE `db``one`.items ADD COLUMN extra INT', schema='other_db', log_pos=160),
+        _table_map_packet(10, 'db`one', 'items', 2, log_pos=180),
+        _table_map_packet(11, 'orders', 'items', 1, log_pos=200),
+        _eof_packet(),
+    ]
+    entry_quoted = _stream_entry('db`one', 'items')
+    entry_orders = _stream_entry('orders', 'items')
+    streams = {
+        'db`one-items': {'catalog_entry': entry_quoted, 'desired_columns': set(entry_quoted.schema.properties)},
+        'orders-items': {'catalog_entry': entry_orders, 'desired_columns': set(entry_orders.schema.properties)},
+    }
+    state = {'bookmarks': {
+        sid: {'log_file': 'mysql-bin.000001', 'log_pos': 4, 'version': 1} for sid in streams
+    }}
+    reader = _make_reader(
+        packets, metadata_by_table, calls, selected_tables=binlog._selected_binlog_table_pairs(streams),
+    )
+
+    original_fetchone = reader.fetchone
+
+    def advancing_fetchone():
+        event = original_fetchone()
+        if isinstance(event, QueryEvent) and '`db``one`' in event.query:
+            metadata_by_table[('db`one', 'items')] = [_column('id', 1), _column('extra', 2)]
+        return event
+
+    reader.fetchone = advancing_fetchone
+
+    with patch.object(binlog.singer, 'write_message'):
+        binlog._run_binlog_sync(
+            None, reader, streams, state, {'engine': 'mariadb', 'use_gtid': False}, 'mysql-bin.000001', 200,
+        )
+
+    assert [col.name for col in reader.table_map[10].columns] == ['id', 'extra']
+    assert [col.name for col in reader.table_map[11].columns] == ['id']
+    assert calls == [('db`one', 'items'), ('orders', 'items'), ('db`one', 'items')]
 
 
 def test_empty_metadata_lookup_is_not_cached():
