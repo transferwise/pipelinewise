@@ -1213,66 +1213,60 @@ _UNSELECTED_TABLE_METADATA = ({
 },)
 
 
-class _FileScopedTableMap(dict):
-    """Clear stale table_id entries whenever reader.log_file advances.
-
-    mysql-replication 0.46 retains ``table_map`` across zero-timestamp artificial
-    ROTATE_EVENTs, and in GTID mode consumes RotateEvent inside ``fetchone()``
-    before returning the next event. Checking ``reader.log_file`` on every map
-    access ensures a reused ``table_id`` in the new file never inherits the
-    previous file's column schema.
-    """
-
-    def __init__(self, reader: BinLogStreamReader, initial: dict[Any, Any] | None = None):
-        super().__init__(initial or {})
-        self._reader = reader
-        self._log_file = reader.log_file
-
-    def _reset_if_rotated(self) -> None:
-        current = self._reader.log_file
-        if self._log_file is not None and current != self._log_file:
-            super().clear()
-        self._log_file = current
-
-    def __contains__(self, key: Any) -> bool:
-        self._reset_if_rotated()
-        return super().__contains__(key)
-
-    def __getitem__(self, key: Any) -> Any:
-        self._reset_if_rotated()
-        return super().__getitem__(key)
-
-    def get(self, key: Any, default: Any = None) -> Any:
-        self._reset_if_rotated()
-        return super().get(key, default)
-
-    def __setitem__(self, key: Any, value: Any) -> None:
-        self._reset_if_rotated()
-        super().__setitem__(key, value)
-
-    def __len__(self) -> int:
-        self._reset_if_rotated()
-        return super().__len__()
-
-    def __iter__(self):
-        self._reset_if_rotated()
-        return super().__iter__()
-
-    def __bool__(self) -> bool:
-        self._reset_if_rotated()
-        return super().__bool__()
-
-
 def _selected_binlog_table_pairs(binlog_streams_map: dict[str, Any]) -> frozenset[tuple[str, str]] | None:
-    """Return exact (schema, table) pairs for selected LOG_BASED streams, if available."""
-    pairs = frozenset(
-        (common.get_database_name(entry['catalog_entry']), entry['catalog_entry'].table)
-        for entry in binlog_streams_map.values()
-        if (entry.get('catalog_entry') is not None
-            and common.get_database_name(entry['catalog_entry'])
-            and entry['catalog_entry'].table)
-    )
-    return pairs or None
+    """Return exact (schema, table) pairs when every selected stream resolves cleanly."""
+    if not binlog_streams_map:
+        return None
+    pairs: set[tuple[str, str]] = set()
+    for entry in binlog_streams_map.values():
+        catalog_entry = entry.get('catalog_entry')
+        if catalog_entry is None:
+            return None
+        schema = common.get_database_name(catalog_entry)
+        table = catalog_entry.table
+        if not schema or not table:
+            return None
+        pairs.add((schema, table))
+    return frozenset(pairs)
+
+
+def _install_file_transition_table_map_reset(reader: BinLogStreamReader) -> None:
+    """Clear reader.table_map at packet boundaries whenever reader.log_file advances."""
+    last_file = reader.log_file
+
+    def clear_if_file_changed() -> None:
+        nonlocal last_file
+        current_file = reader.log_file
+        if last_file is not None and current_file != last_file:
+            reader.table_map.clear()
+        last_file = current_file
+
+    def wrap_stream_connection() -> None:
+        stream_conn = getattr(reader, '_stream_connection', None)
+        read_packet = getattr(stream_conn, '_read_packet', None) if stream_conn is not None else None
+        if not callable(read_packet) or getattr(read_packet, '_pipelinewise_file_aware', False):
+            return
+
+        @wraps(read_packet)
+        def file_aware_read_packet(*args, **kwargs):
+            clear_if_file_changed()
+            return read_packet(*args, **kwargs)
+
+        file_aware_read_packet._pipelinewise_file_aware = True
+        stream_conn._read_packet = file_aware_read_packet
+
+    original_fetchone = reader.fetchone
+
+    @wraps(original_fetchone)
+    def file_aware_fetchone():
+        wrap_stream_connection()
+        clear_if_file_changed()
+        event = original_fetchone()
+        wrap_stream_connection()
+        clear_if_file_changed()
+        return event
+
+    reader.fetchone = file_aware_fetchone
 
 
 def _install_table_metadata_cache(
@@ -1283,12 +1277,12 @@ def _install_table_metadata_cache(
 
     mysql-replication 0.46 clears ``reader.table_map`` on timestamped ROTATE_EVENTs so a server
     restart cannot reuse an in-memory ``table_id`` for another table, and ignores zero-timestamp
-    file transitions. Keeping ``table_map`` resets intact (and clearing ``table_map`` on any
-    binlog file transition) while memoizing selected ``(schema, table)`` lookups and returning
-    a non-empty placeholder for unselected ``(schema, table)`` pairs avoids querying
+    file transitions. Keeping ``table_map`` resets intact (and clearing ``table_map`` at packet
+    boundaries on any binlog file transition) while memoizing selected ``(schema, table)`` lookups
+    and returning a non-empty placeholder for unselected ``(schema, table)`` pairs avoids querying
     ``information_schema.columns`` on every binlog file or for unselected tables, without hiding
     table-map identity updates or standalone row-event boundaries. Non-transaction QueryEvents
-    clear the cache so mid-run DDL refreshes column metadata.
+    clear both the metadata cache and ``reader.table_map`` so mid-run DDL refreshes column metadata.
     """
     if (not isinstance(reader, _REAL_BINLOG_STREAM_READER)
             or not callable(getattr(type(reader), '_BinLogStreamReader__get_table_information', None))):
@@ -1324,31 +1318,18 @@ def _install_table_metadata_cache(
     if ctl_connection is not None:
         ctl_connection._get_table_information = cached_table_information
 
-    reader.table_map = _FileScopedTableMap(reader, reader.table_map)
-    original_fetchone = reader.fetchone
-
-    @wraps(original_fetchone)
-    def file_aware_fetchone():
-        if not isinstance(reader.table_map, _FileScopedTableMap):
-            reader.table_map = _FileScopedTableMap(reader, reader.table_map)
-        event = original_fetchone()
-        if not isinstance(reader.table_map, _FileScopedTableMap):
-            # A timestamped ROTATE_EVENT rebound reader.table_map = {}; re-wrap it so
-            # subsequent zero-timestamp transitions stay protected.
-            reader.table_map = _FileScopedTableMap(reader, reader.table_map)
-        else:
-            reader.table_map._reset_if_rotated()
-        return event
-
-    reader.fetchone = file_aware_fetchone
+    _install_file_transition_table_map_reset(reader)
     return reader
 
 
 def _invalidate_table_metadata_cache(reader: Any) -> None:
-    """Drop cached (schema, table) column definitions after a potential DDL event."""
+    """Drop cached (schema, table) column definitions and retained table_map entries after DDL."""
     cache = getattr(reader, '_table_metadata_cache', None)
     if cache is not None:
         cache.clear()
+    table_map = getattr(reader, 'table_map', None)
+    if isinstance(table_map, dict):
+        table_map.clear()
 
 
 def _reject_unsupported_query(event, streams, bookmarks, reader, transaction, engine):
@@ -1471,6 +1452,12 @@ def _run_binlog_sync(  # noqa: C901
             streams_map_entry = binlog_streams_map.get(tap_stream_id, {})
             catalog_entry = streams_map_entry.get('catalog_entry')
             columns = streams_map_entry.get('desired_columns')
+            if catalog_entry is not None:
+                entry_schema = common.get_database_name(catalog_entry)
+                entry_table = catalog_entry.table
+                if (entry_schema and entry_table
+                        and (binlog_event.schema, binlog_event.table) != (entry_schema, entry_table)):
+                    catalog_entry = None
 
             if not catalog_entry or _event_already_bookmarked(
                     initial_bookmarks.get(tap_stream_id, {}), log_file, log_pos,

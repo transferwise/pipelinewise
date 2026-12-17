@@ -299,7 +299,113 @@ def test_gtid_zero_timestamp_rotation_reused_table_id_clears_stale_schema():
     assert rows_events[0].table == 'customers'
     assert [col.name for col in rows_events[0].columns] == ['customer_id']
     assert rows_events[0].rows == [{'values': {'customer_id': 42}}]
+    assert type(reader.table_map) is dict
+    assert bool(reader.table_map) is True
     assert calls == [('db', 'orders'), ('db', 'customers')]
+
+
+def test_incomplete_selected_stream_metadata_disables_unselected_placeholder():
+    complete = _stream_entry('db', 'orders')
+    incomplete = CatalogEntry(
+        table=None,
+        stream='db-legacy',
+        tap_stream_id='db-legacy',
+        schema=Schema(properties={
+            'id': Schema(type=['integer']),
+            '_sdc_deleted_at': Schema(type=['null', 'string'], format='date-time'),
+        }),
+        metadata=[],
+    )
+    streams = {
+        'db-orders': {'catalog_entry': complete, 'desired_columns': set(complete.schema.properties)},
+        'db-legacy': {'catalog_entry': incomplete, 'desired_columns': set(incomplete.schema.properties)},
+    }
+    assert binlog._selected_binlog_table_pairs(streams) is None
+
+    calls: list[tuple[str, str]] = []
+    metadata_by_table = {('db', 'legacy'): [_column('id', 1)]}
+    packets = [
+        _table_map_packet(10, 'db', 'legacy', 1, log_pos=100),
+        _write_rows_packet(10, [42], log_pos=120),
+        _eof_packet(),
+    ]
+    state = {'bookmarks': {
+        'db-orders': {'log_file': 'mysql-bin.000001', 'log_pos': 4, 'version': 1},
+        'db-legacy': {'log_file': 'mysql-bin.000001', 'log_pos': 4, 'version': 1},
+    }}
+    reader = _make_reader(
+        packets, metadata_by_table, calls, selected_tables=binlog._selected_binlog_table_pairs(streams),
+    )
+
+    emitted = []
+    with patch.object(binlog.singer, 'write_message', side_effect=emitted.append):
+        binlog._run_binlog_sync(
+            None, reader, streams, state, {'engine': 'mariadb', 'use_gtid': False}, 'mysql-bin.000001', 120,
+        )
+
+    records = [(msg.stream, msg.record) for msg in emitted if isinstance(msg, RecordMessage)]
+    assert records == [('db-legacy', {'id': 42})]
+    assert calls == [('db', 'legacy')]
+
+
+def test_ddl_invalidates_retained_table_map_on_same_table_id_reuse():
+    calls: list[tuple[str, str]] = []
+    metadata_by_table = {('db', 'orders'): [_column('id', 1)]}
+    packets = [
+        _table_map_packet(10, 'db', 'staging', 1, log_pos=100),
+        _write_rows_packet(10, [42], log_pos=120),
+        _query_packet('RENAME TABLE staging TO orders', log_pos=140),
+        # Selected table reuses the same table_id=10 in the same binlog file after DDL.
+        _table_map_packet(10, 'db', 'orders', 1, log_pos=160),
+        _write_rows_packet(10, [43], log_pos=180),
+        _eof_packet(),
+    ]
+    entry = _stream_entry('db', 'orders')
+    streams = {'db-orders': {'catalog_entry': entry, 'desired_columns': set(entry.schema.properties)}}
+    state = {'bookmarks': {'db-orders': {'log_file': 'mysql-bin.000001', 'log_pos': 4, 'version': 1}}}
+    reader = _make_reader(
+        packets, metadata_by_table, calls, selected_tables=binlog._selected_binlog_table_pairs(streams),
+    )
+
+    emitted = []
+    with patch.object(binlog.singer, 'write_message', side_effect=emitted.append):
+        binlog._run_binlog_sync(
+            None, reader, streams, state, {'engine': 'mariadb', 'use_gtid': False}, 'mysql-bin.000001', 180,
+        )
+
+    records = [(msg.stream, msg.record) for msg in emitted if isinstance(msg, RecordMessage)]
+    assert records == [('db-orders', {'id': 43})]
+    assert calls == [('db', 'orders')]
+
+
+def test_hyphenated_stream_id_collision_skips_unselected_rows_without_empty_record():
+    calls: list[tuple[str, str]] = []
+    metadata_by_table = {('db-test', 'orders'): [_column('id', 1)]}
+    packets = [
+        _table_map_packet(10, 'db-test', 'orders', 1, log_pos=100),
+        _write_rows_packet(10, [7], log_pos=120),
+        # Unselected table whose schema + '-' + table collides with 'db-test-orders'.
+        _table_map_packet(11, 'db', 'test-orders', 1, log_pos=140),
+        _write_rows_packet(11, [99], log_pos=160),
+        _eof_packet(),
+    ]
+    entry = _stream_entry('db-test', 'orders')
+    streams = {'db-test-orders': {'catalog_entry': entry, 'desired_columns': set(entry.schema.properties)}}
+    state = {'bookmarks': {'db-test-orders': {'log_file': 'mysql-bin.000001', 'log_pos': 4, 'version': 1}}}
+    reader = _make_reader(
+        packets, metadata_by_table, calls, selected_tables=binlog._selected_binlog_table_pairs(streams),
+    )
+
+    emitted = []
+    with patch.object(binlog.singer, 'write_message', side_effect=emitted.append):
+        binlog._run_binlog_sync(
+            None, reader, streams, state, {'engine': 'mariadb', 'use_gtid': False}, 'mysql-bin.000001', 160,
+        )
+
+    records = [(msg.stream, msg.record) for msg in emitted if isinstance(msg, RecordMessage)]
+    assert records == [('db-test-orders', {'id': 7})]
+    assert calls == [('db-test', 'orders')]
+    assert state['bookmarks']['db-test-orders']['log_pos'] == 160
 
 
 def test_same_table_name_in_different_schemas_uses_separate_cache_entries():
