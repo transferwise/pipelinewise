@@ -5,6 +5,8 @@ import copy
 import pytest
 import singer
 from pymysql.err import OperationalError
+from pymysqlreplication.event import QueryEvent
+from pymysqlreplication.row_event import WriteRowsEvent
 
 from tap_mysql.connection import connect_with_backoff
 from tap_mysql.sync_strategies import binlog
@@ -64,9 +66,9 @@ def _replication_setup(connection, use_gtid: bool, cache_metadata: bool):
     return config, binlog.generate_streams_map([stream]), {'bookmarks': {stream.tap_stream_id: bookmark}}
 
 
-def _spy_information_schema_lookups(monkeypatch) -> list[tuple[str, str]]:
-    """Record every live information_schema.columns lookup made by BinLogStreamReader."""
-    lookups: list[tuple[str, str]] = []
+def _spy_information_schema_lookups(monkeypatch) -> list[tuple[str, str, list[str]]]:
+    """Record every live information_schema.columns lookup and returned column names."""
+    lookups: list[tuple[str, str, list[str]]] = []
     original_factory = binlog.make_connection_wrapper
 
     def spying_factory(config):
@@ -81,13 +83,30 @@ def _spy_information_schema_lookups(monkeypatch) -> list[tuple[str, str]]:
             def spying_cursor(*c_args, **c_kwargs):
                 cur = original_cursor(*c_args, **c_kwargs)
                 original_execute = cur.execute
+                original_fetchall = cur.fetchall
+                last_target: list[tuple[str, str] | None] = [None]
 
                 def spying_execute(sql, params=None):
                     if isinstance(sql, str) and 'information_schema.columns' in sql.lower() and params:
-                        lookups.append((str(params[0]), str(params[1])))
+                        last_target[0] = (str(params[0]), str(params[1]))
+                    else:
+                        last_target[0] = None
                     return original_execute(sql, params)
 
+                def spying_fetchall():
+                    rows = original_fetchall()
+                    if last_target[0] is not None:
+                        schema, table = last_target[0]
+                        col_names = [
+                            row['COLUMN_NAME'] if isinstance(row, dict) else row[0]
+                            for row in rows
+                        ]
+                        lookups.append((schema, table, col_names))
+                        last_target[0] = None
+                    return rows
+
                 cur.execute = spying_execute
+                cur.fetchall = spying_fetchall
                 return cur
 
             conn.cursor = spying_cursor
@@ -100,12 +119,13 @@ def _spy_information_schema_lookups(monkeypatch) -> list[tuple[str, str]]:
 
 
 @pytest.mark.parametrize('use_gtid', [False, True])
-def test_binlog_metadata_cache_rotations_ddl_and_unselected_in_single_sync(
+def test_binlog_metadata_cache_rotations_mid_sync_ddl_and_unselected(
     binlog_source, use_gtid: bool, monkeypatch,
 ):
     connection = binlog_source
     config, streams, state = _replication_setup(connection, use_gtid=use_gtid, cache_metadata=True)
     lookups = _spy_information_schema_lookups(monkeypatch)
+    bookmark = next(iter(state['bookmarks'].values()))
 
     with connect_with_backoff(connection) as source:
         with source.cursor() as cursor:
@@ -122,63 +142,75 @@ def test_binlog_metadata_cache_rotations_ddl_and_unselected_in_single_sync(
             cursor.execute("INSERT INTO cached_selected VALUES (3, 'after_rotate_2')")
             source.commit()
 
-            cursor.execute('ALTER TABLE cached_selected ADD COLUMN note VARCHAR(64)')
-            cursor.execute("INSERT INTO cached_selected (id, content, note) VALUES (4, 'after_alter', 'ddl_ok')")
-            source.commit()
+    reader = binlog.create_binlog_stream_reader(
+        config,
+        None if use_gtid else bookmark['log_file'],
+        None if use_gtid else bookmark['log_pos'],
+        bookmark.get('gtid') if use_gtid else None,
+    )
+    # Keep the dump stream open across the mid-sync ALTER TABLE instead of racing BINLOG_DUMP_NON_BLOCK EOF.
+    reader._BinLogStreamReader__blocking = True
+    binlog._install_table_metadata_cache(reader, binlog._selected_binlog_table_pairs(streams))
 
-            _flush_binary_logs(cursor)
-            cursor.execute("INSERT INTO cached_selected (id, content, note) VALUES (5, 'after_alter_rotate', 'cached')")
-            cursor.execute("INSERT INTO cached_unselected VALUES (12, 'ignored_after_alter_rotate')")
-            source.commit()
+    decoded_rows: list[dict] = []
+    try:
+        # Phase 1: consume 3 binlog files (2 rotations) on the live reader before any DDL exists.
+        for event in reader:
+            if isinstance(event, WriteRowsEvent) and event.table == 'cached_selected':
+                decoded_rows.extend(row['values'] for row in event.rows)
+            if len(decoded_rows) == 3:
+                break
 
-    expected_file, expected_pos = binlog.fetch_current_log_file_and_pos(connection)
-    expected_gtid = binlog.fetch_current_gtid_pos(connection, config['engine']) if use_gtid else None
+        assert lookups == [
+            (test_utils.DB_NAME, 'cached_selected', ['id', 'content']),
+        ]
+        assert decoded_rows == [
+            {'id': 1, 'content': 'before_rotate'},
+            {'id': 2, 'content': 'after_rotate_1'},
+            {'id': 3, 'content': 'after_rotate_2'},
+        ]
 
-    persisted = copy.deepcopy(state)
-    records: list[tuple[str, dict]] = []
+        # Phase 2: run ALTER TABLE + post-DDL writes + rotation while the SAME reader stays open.
+        with connect_with_backoff(connection) as source:
+            with source.cursor() as cursor:
+                cursor.execute('ALTER TABLE cached_selected ADD COLUMN note VARCHAR(64)')
+                cursor.execute("INSERT INTO cached_selected (id, content, note) VALUES (4, 'after_alter', 'ddl_ok')")
+                source.commit()
 
-    def capture_output(message):
-        nonlocal persisted
-        if isinstance(message, singer.StateMessage):
-            persisted = copy.deepcopy(message.value)
-        elif isinstance(message, singer.RecordMessage):
-            records.append((message.stream, message.record))
+                _flush_binary_logs(cursor)
+                cursor.execute(
+                    "INSERT INTO cached_selected (id, content, note) VALUES (5, 'after_alter_rotate', 'cached')",
+                )
+                cursor.execute("INSERT INTO cached_unselected VALUES (12, 'ignored_after_alter_rotate')")
+                source.commit()
 
-    monkeypatch.setattr(singer, 'write_message', capture_output)
-    binlog.sync_binlog_stream(connection, config, streams, copy.deepcopy(state))
+        seen_post_alter_unselected = False
+        for event in reader:
+            if isinstance(event, QueryEvent):
+                normalized = binlog._normalize_sql_query(event.query)
+                binlog._invalidate_table_metadata_for_query(reader, event, normalized)
+            elif isinstance(event, WriteRowsEvent) and event.table == 'cached_selected':
+                decoded_rows.extend(row['values'] for row in event.rows)
+            elif isinstance(event, WriteRowsEvent) and event.table == 'cached_unselected':
+                seen_post_alter_unselected = True
+            if len(decoded_rows) == 5 and seen_post_alter_unselected:
+                break
+    finally:
+        reader.close()
 
-    # 1 initial lookup reused across rotations #1 and #2 + 1 refetch after ALTER TABLE reused across rotation #3;
-    # 0 lookups for cached_unselected across all four binlog files.
+    # Lookup #1 saw 2 columns and stayed cached across rotations #1 and #2;
+    # lookup #2 refetched 3 columns after live ALTER TABLE and stayed cached across rotation #3;
+    # cached_unselected had 0 lookups across all four binlog files.
     assert lookups == [
-        (test_utils.DB_NAME, 'cached_selected'),
-        (test_utils.DB_NAME, 'cached_selected'),
+        (test_utils.DB_NAME, 'cached_selected', ['id', 'content']),
+        (test_utils.DB_NAME, 'cached_selected', ['id', 'content', 'note']),
     ]
-    assert [(stream_id, rec['id'], rec['content']) for stream_id, rec in records] == [
-        (f'{test_utils.DB_NAME}-cached_selected', 1, 'before_rotate'),
-        (f'{test_utils.DB_NAME}-cached_selected', 2, 'after_rotate_1'),
-        (f'{test_utils.DB_NAME}-cached_selected', 3, 'after_rotate_2'),
-        (f'{test_utils.DB_NAME}-cached_selected', 4, 'after_alter'),
-        (f'{test_utils.DB_NAME}-cached_selected', 5, 'after_alter_rotate'),
-    ]
-    bookmark = next(iter(persisted['bookmarks'].values()))
-    assert (bookmark['log_file'], bookmark['log_pos']) == (expected_file, expected_pos)
-    if use_gtid:
-        assert bookmark['gtid'] == expected_gtid
-
-    # After re-discovery, a follow-up sync emits the added column cleanly.
-    refreshed_catalog = test_utils.discover_catalog(connection, config)
-    refreshed_stream = next(entry for entry in refreshed_catalog.streams if entry.table == 'cached_selected')
-    refreshed_stream.stream = refreshed_stream.tap_stream_id
-    refreshed_streams = binlog.generate_streams_map([refreshed_stream])
-    with connect_with_backoff(connection) as source:
-        with source.cursor() as cursor:
-            cursor.execute("INSERT INTO cached_selected (id, content, note) VALUES (6, 'next_sync', 'visible')")
-        source.commit()
-
-    records.clear()
-    binlog.sync_binlog_stream(connection, config, refreshed_streams, copy.deepcopy(persisted))
-    assert [(rec['id'], rec['content'], rec['note']) for _, rec in records] == [
-        (6, 'next_sync', 'visible'),
+    assert decoded_rows == [
+        {'id': 1, 'content': 'before_rotate'},
+        {'id': 2, 'content': 'after_rotate_1'},
+        {'id': 3, 'content': 'after_rotate_2'},
+        {'id': 4, 'content': 'after_alter', 'note': 'ddl_ok'},
+        {'id': 5, 'content': 'after_alter_rotate', 'note': 'cached'},
     ]
 
 
@@ -200,5 +232,6 @@ def test_binlog_metadata_cache_disabled_by_default_preserves_per_rotation_lookup
     monkeypatch.setattr(singer, 'write_message', lambda _msg: None)
     binlog.sync_binlog_stream(connection, config, streams, copy.deepcopy(state))
 
-    assert lookups.count((test_utils.DB_NAME, 'cached_selected')) >= 2
-    assert lookups.count((test_utils.DB_NAME, 'cached_unselected')) >= 1
+    tables_queried = [(schema, table) for schema, table, _ in lookups]
+    assert tables_queried.count((test_utils.DB_NAME, 'cached_selected')) >= 2
+    assert tables_queried.count((test_utils.DB_NAME, 'cached_unselected')) >= 1

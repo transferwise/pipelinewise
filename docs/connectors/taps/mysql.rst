@@ -67,6 +67,7 @@ Configuration
      dbname: "orders"
      engine: "mariadb"
      use_gtid: true
+     cache_binlog_table_metadata: false
    target: "snowflake"
    batch_size_rows: 20000
    stream_buffer_size: 0

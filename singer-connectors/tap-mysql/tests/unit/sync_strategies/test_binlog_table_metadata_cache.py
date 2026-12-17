@@ -840,3 +840,62 @@ def test_sync_binlog_stream_installs_cache_only_when_flag_enabled():
 
     assert run_with_flag(False) == []
     assert run_with_flag(True) == [frozenset({('db', 'orders')})]
+
+
+def test_generate_streams_map_rejects_ambiguous_hyphenated_tap_stream_ids():
+    first = _stream_entry('db', 'test-orders')
+    second = _stream_entry('db-test', 'orders')
+    assert first.tap_stream_id == second.tap_stream_id == 'db-test-orders'
+
+    with pytest.raises(ValueError, match='Ambiguous binlog tap_stream_id'):
+        binlog.generate_streams_map([first, second])
+
+
+def test_quoted_semicolon_schema_ddl_evicts_target_and_qualified_drop_preserves_other_schemas():
+    calls: list[tuple[str, str]] = []
+    metadata_by_table = {
+        ('sales;archive', 'orders'): [_column('id', 1)],
+        ('db2', 'customers'): [_column('id', 1)],
+    }
+    packets = [
+        _table_map_packet(10, 'sales;archive', 'orders', 1, log_pos=100),
+        _table_map_packet(11, 'db2', 'customers', 1, log_pos=120),
+        # Qualified single-table DROP in unselected schema with empty event_schema must not flush db2 or sales;archive.
+        _query_packet('DROP TABLE IF EXISTS other_db.staging', schema='', log_pos=140),
+        # Quoted schema containing ';' must stay intact and evict only sales;archive.
+        _query_packet('ALTER TABLE `sales;archive`.`orders` ADD COLUMN note INT', schema='other_db', log_pos=160),
+        _table_map_packet(10, 'sales;archive', 'orders', 2, log_pos=180),
+        _table_map_packet(11, 'db2', 'customers', 1, log_pos=200),
+        _eof_packet(),
+    ]
+    entry_sales = _stream_entry('sales;archive', 'orders')
+    entry_db2 = _stream_entry('db2', 'customers')
+    streams = {
+        'sales;archive-orders': {'catalog_entry': entry_sales, 'desired_columns': set(entry_sales.schema.properties)},
+        'db2-customers': {'catalog_entry': entry_db2, 'desired_columns': set(entry_db2.schema.properties)},
+    }
+    state = {'bookmarks': {
+        sid: {'log_file': 'mysql-bin.000001', 'log_pos': 4, 'version': 1} for sid in streams
+    }}
+    reader = _make_reader(
+        packets, metadata_by_table, calls, selected_tables=binlog._selected_binlog_table_pairs(streams),
+    )
+
+    original_fetchone = reader.fetchone
+
+    def advancing_fetchone():
+        event = original_fetchone()
+        if isinstance(event, QueryEvent) and '`sales;archive`' in event.query:
+            metadata_by_table[('sales;archive', 'orders')] = [_column('id', 1), _column('note', 2)]
+        return event
+
+    reader.fetchone = advancing_fetchone
+
+    with patch.object(binlog.singer, 'write_message'):
+        binlog._run_binlog_sync(
+            None, reader, streams, state, {'engine': 'mariadb', 'use_gtid': False}, 'mysql-bin.000001', 200,
+        )
+
+    assert [col.name for col in reader.table_map[10].columns] == ['id', 'note']
+    assert [col.name for col in reader.table_map[11].columns] == ['id']
+    assert calls == [('sales;archive', 'orders'), ('db2', 'customers'), ('sales;archive', 'orders')]

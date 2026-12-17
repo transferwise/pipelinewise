@@ -896,6 +896,17 @@ def generate_streams_map(binlog_streams):
     stream_map = {}
 
     for catalog_entry in binlog_streams:
+        existing = stream_map.get(catalog_entry.tap_stream_id)
+        if existing is not None:
+            existing_entry = existing['catalog_entry']
+            existing_pair = (common.get_database_name(existing_entry), existing_entry.table)
+            current_pair = (common.get_database_name(catalog_entry), catalog_entry.table)
+            if existing_pair != current_pair:
+                raise ValueError(
+                    f'Ambiguous binlog tap_stream_id {catalog_entry.tap_stream_id!r} '
+                    f'shared by {existing_pair[0]}.{existing_pair[1]} and '
+                    f'{current_pair[0]}.{current_pair[1]}.',
+                )
         columns = add_automatic_properties(catalog_entry,
                                            list(catalog_entry.schema.properties.keys()))
 
@@ -1154,10 +1165,15 @@ _DROP_SCHEMA_RE = re.compile(
 _SINGLE_TABLE_DDL_TARGET_RE = re.compile(
     rf'^(?:ALTER\s+(?:(?:ONLINE|OFFLINE|IGNORE|NOWAIT|WAIT\s+\d+)\s+)*TABLE'
     rf'|CREATE\s+(?:OR\s+REPLACE\s+)?TABLE(?:\s+IF\s+NOT\s+EXISTS)?'
+    rf'|DROP\s+TABLE(?:\s+IF\s+EXISTS)?'
     rf'|TRUNCATE(?:\s+TABLE)?)\s+({_SQL_IDENTIFIER})(?:\s*\.\s*({_SQL_IDENTIFIER}))?',
     re.IGNORECASE,
 )
 _MULTI_TARGET_ALTER_RE = re.compile(r'\b(?:RENAME|EXCHANGE)\b', re.IGNORECASE)
+_SQL_STATEMENT_TOKEN_RE = re.compile(
+    r"`(?:``|[^`])*`|\"(?:\"\"|[^\"])*\"|'(?:''|\\.|[^'\\])*'|;|[^`\"';]+",
+    re.DOTALL,
+)
 _TABLE_DDL_RE = re.compile(
     r'^(?:ALTER\s+(?:(?:ONLINE|OFFLINE|IGNORE|NOWAIT|WAIT\s+\d+)\s+)*TABLE'
     r'|RENAME\s+TABLE'
@@ -1405,6 +1421,24 @@ def _install_table_metadata_cache(
     return reader
 
 
+def _split_sql_statements(query: str) -> list[str]:
+    """Split SQL on statement semicolons without breaking inside quoted identifiers or strings."""
+    statements: list[str] = []
+    current: list[str] = []
+    for token in _SQL_STATEMENT_TOKEN_RE.findall(query):
+        if token == ';':
+            stmt = ''.join(current).strip()
+            if stmt:
+                statements.append(stmt)
+            current = []
+        else:
+            current.append(token)
+    tail = ''.join(current).strip()
+    if tail:
+        statements.append(tail)
+    return statements
+
+
 def _ddl_affected_schemas(
         event_schema: str, ddl_statements: list[str], selected_schemas: set[str],
 ) -> set[str]:
@@ -1421,7 +1455,8 @@ def _ddl_affected_schemas(
             affected.update(selected_by_fold.get(_unescape_sql_identifier(drop_match.group(1)).casefold(), ()))
             continue
         single_match = _SINGLE_TABLE_DDL_TARGET_RE.match(stmt)
-        if single_match and single_match.group(2) and not _MULTI_TARGET_ALTER_RE.search(stmt):
+        is_multi_drop = stmt.upper().startswith('DROP ') and ',' in stmt
+        if single_match and single_match.group(2) and not is_multi_drop and not _MULTI_TARGET_ALTER_RE.search(stmt):
             affected.update(selected_by_fold.get(_unescape_sql_identifier(single_match.group(1)).casefold(), ()))
             continue
         has_unqualified = True
@@ -1445,7 +1480,7 @@ def _invalidate_table_metadata_for_query(reader: Any, event: QueryEvent, normali
     cache = getattr(reader, '_table_metadata_cache', None)
     if cache is None:
         return
-    ddl_statements = [stmt.strip() for stmt in normalized_query.split(';') if _TABLE_DDL_RE.match(stmt.strip())]
+    ddl_statements = [stmt for stmt in _split_sql_statements(normalized_query) if _TABLE_DDL_RE.match(stmt)]
     if not ddl_statements:
         return
     table_map = getattr(reader, 'table_map', None)
