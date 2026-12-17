@@ -198,6 +198,12 @@ Operational notes
   Binlog replication skips status variables that the bundled decoder does not
   recognize. It still reads the statement and continues. No server setting
   change is needed.
+- LOG_BASED replication passes the tap's selected table names to the binlog
+  decoder, skipping unselected tables before metadata lookup. It caches
+  ``information_schema.columns`` results per ``(schema, table)`` across binlog
+  rotations for the run while still clearing ``table_id`` mappings on rotation.
+  Any non-transaction ``QueryEvent`` (such as ``ALTER TABLE``) clears the cache
+  so mid-run DDL refreshes column metadata. No server setting change is needed.
 - PipelineWise retries a lost file/position connection twice from
   target-acknowledged state, waiting 30 seconds before the second attempt and
   60 seconds before the third. Recoverable disconnects log warnings; a

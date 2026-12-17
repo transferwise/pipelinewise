@@ -861,6 +861,7 @@ class TestBinlogSyncStrategy(TestCase):
                                         XidEvent, TableMapEvent, XAPrepareEvent, RotateEvent],
                         'fail_on_table_metadata_unavailable': True,
                         'filter_non_implemented_events': False,
+                        'only_tables': ['stream1', 'stream2'],
                         'log_file': 'binlog0001',
                         'log_pos': 50,
                         'resume_stream': True,
@@ -1668,6 +1669,7 @@ class TestBinlogSyncStrategy(TestCase):
                         'auto_position': '0-123-555',
                         'fail_on_table_metadata_unavailable': True,
                         'filter_non_implemented_events': False,
+                        'only_tables': ['stream1', 'stream2'],
                     }
                 )
 

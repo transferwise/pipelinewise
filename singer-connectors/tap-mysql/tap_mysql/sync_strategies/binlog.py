@@ -1134,13 +1134,93 @@ class _BinlogCheckpoint:
         self.standalone = False
 
 
+_REAL_BINLOG_STREAM_READER = BinLogStreamReader
+_TRANSACTION_CONTROL_WORDS = frozenset({'BEGIN', 'COMMIT', 'ROLLBACK'})
+_TRANSACTION_CONTROL_QUERY_RE = re.compile(
+    r'(?:BEGIN|COMMIT|ROLLBACK)(?:\s+WORK)?'
+    r'|(?:SAVEPOINT|RELEASE\s+SAVEPOINT|ROLLBACK(?:\s+WORK)?\s+TO(?:\s+SAVEPOINT)?)\s+[^;]+',
+    re.IGNORECASE,
+)
+
+
+def _normalize_sql_query(raw_query: str | bytes) -> str:
+    """Strip SQL comments while unwrapping MySQL and MariaDB executable comments."""
+    query = raw_query.decode('utf-8', errors='replace') if isinstance(raw_query, bytes) else raw_query
+    tokens = re.findall(r'`(?:``|[^`])*`|"(?:""|[^"])*"|/\*.*?\*/|--(?=\s)[^\r\n]*|\#[^\r\n]*|[\w$]+|[^\s]',
+                        query, flags=re.DOTALL)
+    return ' '.join(re.sub(r'/\*(?:M)?!\d*\s*(.*?)\*/', r'\1', token, flags=re.DOTALL)
+                    for token in tokens if not token.startswith(('--', '#')) and (
+                        not token.startswith('/*') or re.match(r'/\*(?:M)?!', token)))
+
+
+def _is_transaction_control_query(raw_query: str | bytes) -> bool:
+    """Return whether a binlog QueryEvent is pure transaction control rather than DDL."""
+    query = raw_query.decode('utf-8', errors='replace') if isinstance(raw_query, bytes) else raw_query
+    stripped = query.strip()
+    if stripped.upper() in _TRANSACTION_CONTROL_WORDS:
+        return True
+    normalized = _normalize_sql_query(stripped).strip()
+    return bool(_TRANSACTION_CONTROL_QUERY_RE.fullmatch(normalized))
+
+
+def _selected_binlog_tables(binlog_streams_map: dict[str, Any]) -> list[str] | None:
+    """Return sorted distinct table names for selected LOG_BASED streams, if available."""
+    tables = sorted({
+        entry['catalog_entry'].table
+        for entry in binlog_streams_map.values()
+        if entry.get('catalog_entry') is not None and entry['catalog_entry'].table
+    })
+    return tables or None
+
+
+def _install_table_metadata_cache(reader: BinLogStreamReader) -> BinLogStreamReader:
+    """Cache information_schema.columns results by (schema, table) across binlog rotations.
+
+    mysql-replication 0.46 clears ``reader.table_map`` on every timestamped ROTATE_EVENT so a
+    server restart cannot reuse an in-memory ``table_id`` for another table. Keeping that
+    ``table_map`` reset intact while memoizing ``(schema, table)`` lookups avoids re-querying
+    ``information_schema.columns`` on every binlog file; non-transaction QueryEvents clear the
+    cache so mid-run DDL refreshes column metadata.
+    """
+    if (not isinstance(reader, _REAL_BINLOG_STREAM_READER)
+            or not callable(getattr(type(reader), '_BinLogStreamReader__get_table_information', None))):
+        return reader
+    fetch_table_information = reader._BinLogStreamReader__get_table_information
+    if getattr(fetch_table_information, '_pipelinewise_table_metadata_cache', None) is not None:
+        return reader
+
+    cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
+
+    @wraps(fetch_table_information)
+    def cached_table_information(schema: str, table: str) -> list[dict[str, Any]]:
+        key = (schema, table)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        columns = fetch_table_information(schema, table)
+        if columns:
+            cache[key] = columns
+        return columns
+
+    cached_table_information._pipelinewise_table_metadata_cache = cache
+    reader._BinLogStreamReader__get_table_information = cached_table_information
+    reader._table_metadata_cache = cache
+    ctl_connection = getattr(reader, '_ctl_connection', None)
+    if ctl_connection is not None:
+        ctl_connection._get_table_information = cached_table_information
+    return reader
+
+
+def _invalidate_table_metadata_cache(reader: Any) -> None:
+    """Drop cached (schema, table) column definitions after a potential DDL event."""
+    cache = getattr(reader, '_table_metadata_cache', None)
+    if cache is not None:
+        cache.clear()
+
+
 def _reject_unsupported_query(event, streams, bookmarks, reader, transaction, engine):
     """TRUNCATE has no row delete images and cannot be applied by the Singer target."""
-    tokens = re.findall(r'`(?:``|[^`])*`|"(?:""|[^"])*"|/\*.*?\*/|--(?=\s)[^\r\n]*|\#[^\r\n]*|[\w$]+|[^\s]',
-                        event.query, flags=re.DOTALL)
-    query = ' '.join(re.sub(r'/\*(?:M)?!\d*\s*(.*?)\*/', r'\1', token, flags=re.DOTALL)
-                     for token in tokens if not token.startswith(('--', '#')) and (
-                         not token.startswith('/*') or re.match(r'/\*(?:M)?!', token)))
+    query = _normalize_sql_query(event.query)
     if not re.match(r'TRUNCATE\b', query, re.IGNORECASE):
         return
     identifier = r'(?:`(?:``|[^`])+`|"(?:""|[^"])+"|[\w$]+)'
@@ -1240,6 +1320,8 @@ def _run_binlog_sync(  # noqa: C901
             _reject_unsupported_query(
                 binlog_event, binlog_streams_map, initial_bookmarks, reader,
                 _pending_gtid(checkpoint), config['engine'])
+            if not _is_transaction_control_query(binlog_event.query):
+                _invalidate_table_metadata_cache(reader)
         elif isinstance(binlog_event, NotImplementedEvent):
             if checkpoint.use_gtid and binlog_event.event_type == 34:
                 raise ValueError('GTID replication encountered an anonymous transaction; perform a full resync.')
@@ -1416,7 +1498,8 @@ def create_binlog_stream_reader(
         config: Dict,
         log_file: Optional[str],
         log_pos: Optional[int],
-        gtid_pos: Optional[str]
+        gtid_pos: Optional[str],
+        only_tables: list[str] | None = None,
 ) -> BinLogStreamReader:
     """
     Create an instance of BinlogStreamReader with the right config
@@ -1426,6 +1509,7 @@ def create_binlog_stream_reader(
         log_file: binlog file name to start replication from (Optional if using gtid)
         log_pos: binlog pos to start replication from (Optional if using gtid)
         gtid_pos: GTID pos to start replication from (Optional if using log_file & pos)
+        only_tables: optional list of selected table names to decode from the binlog stream
 
     Returns: Instance of BinlogStreamReader
     """
@@ -1455,6 +1539,9 @@ def create_binlog_stream_reader(
     if config.get('filter_dbs'):
         kwargs['only_schemas'] = config['filter_dbs'].split(',')
 
+    if only_tables:
+        kwargs['only_tables'] = list(only_tables)
+
     if config['use_gtid']:
 
         if not gtid_pos:
@@ -1478,7 +1565,7 @@ def create_binlog_stream_reader(
         kwargs['log_pos'] = log_pos
         kwargs['resume_stream'] = True
 
-    return BinLogStreamReader(**kwargs)
+    return _install_table_metadata_cache(BinLogStreamReader(**kwargs))
 
 
 def sync_binlog_stream(
@@ -1539,7 +1626,9 @@ def sync_binlog_stream(
     reader = None
 
     try:
-        reader = create_binlog_stream_reader(runtime_config, log_file, log_pos, gtid)
+        selected_tables = _selected_binlog_tables(binlog_streams_map)
+        reader_kwargs = {'only_tables': selected_tables} if selected_tables else {}
+        reader = create_binlog_stream_reader(runtime_config, log_file, log_pos, gtid, **reader_kwargs)
 
         if end_log_file is None:
             end_log_file, end_log_pos = fetch_current_log_file_and_pos(mysql_conn)

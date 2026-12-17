@@ -1,3 +1,9 @@
+0.103.7 (2026-12-17)
+--------------------
+
+- Reduce repeated `information_schema.columns` queries during `tap-mysql` LOG_BASED replication on high-write MariaDB and MySQL sources. The binlog reader now filters table-map and row events to the tap's selected table names. It also caches `(schema, table)` column metadata across binlog file rotations for each run while preserving `table_id` resets on rotation, and clears the cache on any non-transaction `QueryEvent` (DDL). See [MySQL/MariaDB operational notes](docs/connectors/taps/mysql.rst#operational-notes).
+- No YAML, state, or server configuration change is required.
+
 0.103.6 (2026-12-11)
 --------------------
 
