@@ -340,3 +340,49 @@ class TapInfoTestCase(TestCase):
                 instance.logger.error.assert_called_once_with(
                     'This command only supports mysql, postgres and yugabyte taps'
                 )
+
+    def test_tap_info_disambiguates_colliding_stream_ids_by_physical_table(self):
+        """When sales.prod-orders and sales-prod.orders share a stream ID, tap_info resolves the selected one."""
+        instance = cli.PipelineWise.__new__(cli.PipelineWise)
+        instance.args = SimpleNamespace(tap='tap_one', target='target_one')
+        instance.config_dir = '/unused'
+        catalog = {'streams': [
+            {
+                'tap_stream_id': 'sales-prod-orders',
+                'table_name': 'prod-orders',
+                'metadata': [{'breadcrumb': [], 'metadata': {'database-name': 'sales', 'selected': False}}],
+            },
+            {
+                'tap_stream_id': 'sales-prod-orders',
+                'table_name': 'orders',
+                'metadata': [{'breadcrumb': [], 'metadata': {'database-name': 'sales-prod', 'selected': True}}],
+            },
+        ]}
+        selection = {'selection': [{
+            'tap_stream_id': 'sales-prod-orders',
+            'source_schema': 'sales-prod',
+            'table_name': 'orders',
+            'replication_method': 'LOG_BASED',
+        }]}
+        with (
+            mock.patch('pipelinewise.cli.pipelinewise.get_source_table_details', return_value={
+                ('sales-prod', 'orders'): {'size_bytes': 2048, 'indexes': [], 'primary_key': None},
+            }) as get_details,
+            mock.patch.object(instance, 'get_targets', return_value=[{
+                'id': 'target_one', 'taps': [{'id': 'tap_one', 'type': 'tap-mysql'}],
+            }]),
+            mock.patch('builtins.open', side_effect=[
+                StringIO(json.dumps({'host': 'localhost'})),
+                StringIO(json.dumps(selection)),
+                StringIO(json.dumps(catalog)),
+            ]),
+            mock.patch('sys.stdout', new_callable=StringIO) as stdout,
+        ):
+            instance.tap_info()
+
+        get_details.assert_called_once_with('tap-mysql', {'host': 'localhost'}, [('sales-prod', 'orders')])
+        self.assertEqual(json.loads(stdout.getvalue())['tap_information']['selected_tables'], {
+            'sales-prod': {'orders': {
+                'replication_method': 'LOG_BASED', 'size_bytes': 2048, 'indexes': [], 'primary_key': None,
+            }},
+        })

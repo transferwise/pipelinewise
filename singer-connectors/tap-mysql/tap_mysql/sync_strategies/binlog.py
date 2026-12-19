@@ -907,7 +907,9 @@ def generate_streams_map(binlog_streams):
                 raise ValueError(
                     f'Ambiguous binlog tap_stream_id {catalog_entry.tap_stream_id!r} '
                     f'shared by {existing_pair[0]}.{existing_pair[1]} and '
-                    f'{current_pair[0]}.{current_pair[1]}.',
+                    f'{current_pair[0]}.{current_pair[1]}. '
+                    'Re-run import_config to refresh stream selection, or remove or rename one '
+                    'of the colliding tables.',
                 )
         columns = add_automatic_properties(catalog_entry,
                                            list(catalog_entry.schema.properties.keys()))
@@ -1161,17 +1163,11 @@ _TRANSACTION_END_RE = re.compile(
     re.IGNORECASE,
 )
 _SQL_IDENTIFIER = r'(?:`(?:``|[^`])+`|"(?:""|[^"])+"|[\w$]+)'
-_QUALIFIED_SQL_IDENTIFIER_RE = re.compile(rf'({_SQL_IDENTIFIER})\s*\.\s*({_SQL_IDENTIFIER})')
-_DROP_SCHEMA_RE = re.compile(
-    rf'^DROP\s+(?:DATABASE|SCHEMA)\s+(?:IF\s+EXISTS\s+)?({_SQL_IDENTIFIER})', re.IGNORECASE)
-_SINGLE_TABLE_DDL_TARGET_RE = re.compile(
-    rf'^(?:ALTER\s+(?:(?:ONLINE|OFFLINE|IGNORE|NOWAIT|WAIT\s+\d+)\s+)*TABLE'
-    rf'|CREATE\s+(?:OR\s+REPLACE\s+)?TABLE(?:\s+IF\s+NOT\s+EXISTS)?'
-    rf'|DROP\s+TABLE(?:\s+IF\s+EXISTS)?'
-    rf'|TRUNCATE(?:\s+TABLE)?)\s+({_SQL_IDENTIFIER})(?:\s*\.\s*({_SQL_IDENTIFIER}))?',
-    re.IGNORECASE,
+_SQL_LEX_TOKEN_RE = re.compile(
+    r"`(?:``|[^`])*`|\"(?:\"\"|[^\"])*\"|'(?:''|\\.|[^'\\])*'|[\w$]+|[.,();]",
+    re.DOTALL,
 )
-_MULTI_TARGET_ALTER_RE = re.compile(r'\b(?:RENAME|EXCHANGE)\b', re.IGNORECASE)
+_ALTER_NON_TABLE_RENAME_KEYWORDS = frozenset({'COLUMN', 'INDEX', 'KEY'})
 _SQL_STATEMENT_TOKEN_RE = re.compile(
     r"`(?:``|[^`])*`|\"(?:\"\"|[^\"])*\"|'(?:''|\\.|[^'\\])*'|;|[^`\"';]+",
     re.DOTALL,
@@ -1266,13 +1262,24 @@ def _selected_binlog_table_pairs(binlog_streams_map: dict[str, Any]) -> frozense
     return frozenset(pairs)
 
 
-def _extract_table_map_id(pkt: Any) -> int | None:
-    """Return the 6-byte table_id from a TABLE_MAP_EVENT packet, or None for other packets."""
+def _extract_table_map_header(pkt: Any) -> tuple[int, str, str] | None:
+    """Return (table_id, schema, table) from a TABLE_MAP_EVENT packet, or None."""
     data = getattr(pkt, '_data', None)
-    if (isinstance(data, (bytes, bytearray)) and len(data) >= 26
-            and data[0] == 0 and data[5] == BINLOG.TABLE_MAP_EVENT):
-        return int.from_bytes(data[20:26], 'little')
-    return None
+    if (not isinstance(data, (bytes, bytearray)) or len(data) < 31
+            or data[0] != 0 or data[5] != BINLOG.TABLE_MAP_EVENT):
+        return None
+    table_id = int.from_bytes(data[20:26], 'little')
+    schema_len = data[28]
+    table_len_pos = 30 + schema_len
+    if table_len_pos >= len(data):
+        return None
+    table_len = data[table_len_pos]
+    table_end = table_len_pos + 1 + table_len
+    if table_end > len(data):
+        return None
+    schema = bytes(data[29:29 + schema_len]).decode('utf-8', errors='replace')
+    table = bytes(data[table_len_pos + 1:table_end]).decode('utf-8', errors='replace')
+    return table_id, schema, table
 
 
 def _reset_ctl_connection(reader: BinLogStreamReader) -> None:
@@ -1328,7 +1335,15 @@ def _install_file_transition_table_map_reset(
         def file_aware_read_packet(*args, **kwargs):
             clear_if_file_changed()
             pkt = read_packet(*args, **kwargs)
-            packet_state['table_id'] = _extract_table_map_id(pkt)
+            header = _extract_table_map_header(pkt)
+            if header is not None:
+                table_id, schema, table = header
+                packet_state['table_id'] = table_id
+                existing = reader.table_map.get(table_id)
+                if existing is not None and (existing.schema, existing.table) != (schema, table):
+                    del reader.table_map[table_id]
+            else:
+                packet_state['table_id'] = None
             return pkt
 
         file_aware_read_packet._pipelinewise_file_aware = True
@@ -1375,7 +1390,7 @@ def _install_table_metadata_cache(
     stream reconnects) while caching selected ``(schema, table)`` lookups keyed to their active
     ``table_id`` avoids querying ``information_schema.columns`` on every binlog file or for
     unselected tables. Any ``table_id`` change (including DDL not logged as a QueryEvent) or
-    table-altering DDL QueryEvent targeting a selected schema refreshes column metadata.
+    table-altering DDL QueryEvent refreshes column metadata only for the affected physical tables.
     """
     if not issubclass(type(reader), _REAL_BINLOG_STREAM_READER):
         return reader
@@ -1443,35 +1458,281 @@ def _split_sql_statements(query: str) -> list[str]:
     return statements
 
 
-def _ddl_affected_schemas(
-        event_schema: str, ddl_statements: list[str], selected_schemas: set[str],
-) -> set[str]:
-    """Return selected schemas that may be affected by the given DDL statements."""
-    selected_by_fold: dict[str, set[str]] = {}
-    for schema in selected_schemas:
-        selected_by_fold.setdefault(schema.casefold(), set()).add(schema)
-    affected: set[str] = set()
-    has_unqualified = False
+class _DdlAffectedTargets:
+    """Casefolded physical tables or schemas affected by table DDL statements."""
 
+    __slots__ = ('tables', 'schemas', 'unqualified_tables', 'clear_all')
+
+    def __init__(self) -> None:
+        self.tables: set[tuple[str, str]] = set()
+        self.schemas: set[str] = set()
+        self.unqualified_tables: set[str] = set()
+        self.clear_all: bool = False
+
+    def add_table(self, schema: str | None, table: str, default_schemas: Sequence[str] = ()) -> None:
+        folded_table = table.casefold()
+        if schema:
+            self.tables.add((schema.casefold(), folded_table))
+            return
+        resolved = [candidate for candidate in default_schemas if candidate]
+        if resolved:
+            for candidate in resolved:
+                self.tables.add((candidate.casefold(), folded_table))
+        else:
+            self.unqualified_tables.add(folded_table)
+
+    def matches(self, schema: str, table: str) -> bool:
+        if self.clear_all:
+            return True
+        folded_schema = schema.casefold()
+        folded_table = table.casefold()
+        return (
+            folded_schema in self.schemas
+            or folded_table in self.unqualified_tables
+            or (folded_schema, folded_table) in self.tables
+        )
+
+    def is_empty(self) -> bool:
+        return not (self.clear_all or self.tables or self.schemas or self.unqualified_tables)
+
+
+def _is_sql_identifier_token(token: str) -> bool:
+    return bool(token) and token[0] not in "'.,();"
+
+
+def _is_unquoted_keyword(token: str, keyword: str) -> bool:
+    return not token.startswith(('`', '"', "'")) and token.upper() == keyword
+
+
+def _skip_sql_ddl_modifiers(tokens: list[str], idx: int, allow_if_not_exists: bool = False) -> int:
+    """Advance past WAIT n, NOWAIT, IF EXISTS, or IF NOT EXISTS modifiers."""
+    while idx < len(tokens):
+        if _is_unquoted_keyword(tokens[idx], 'NOWAIT'):
+            idx += 1
+        elif _is_unquoted_keyword(tokens[idx], 'WAIT') and idx + 1 < len(tokens) and tokens[idx + 1].isdigit():
+            idx += 2
+        elif (
+            idx + 1 < len(tokens)
+            and _is_unquoted_keyword(tokens[idx], 'IF')
+            and _is_unquoted_keyword(tokens[idx + 1], 'EXISTS')
+        ):
+            idx += 2
+        elif (
+            allow_if_not_exists
+            and idx + 2 < len(tokens)
+            and _is_unquoted_keyword(tokens[idx], 'IF')
+            and _is_unquoted_keyword(tokens[idx + 1], 'NOT')
+            and _is_unquoted_keyword(tokens[idx + 2], 'EXISTS')
+        ):
+            idx += 3
+        else:
+            break
+    return idx
+
+
+def _parse_sql_table_ref(tokens: list[str], idx: int) -> tuple[tuple[str | None, str] | None, int]:
+    """Parse an optional schema-qualified SQL table reference starting at tokens[idx]."""
+    if idx >= len(tokens) or not _is_sql_identifier_token(tokens[idx]):
+        return None, idx
+    first = _unescape_sql_identifier(tokens[idx])
+    if idx + 2 < len(tokens) and tokens[idx + 1] == '.' and _is_sql_identifier_token(tokens[idx + 2]):
+        return (first, _unescape_sql_identifier(tokens[idx + 2])), idx + 3
+    return (None, first), idx + 1
+
+
+def _parse_alter_secondary_table_ref(
+        tokens: list[str], idx: int, at_clause_start: bool,
+) -> tuple[tuple[str | None, str] | None, int]:
+    """Parse secondary table targets in ALTER TABLE (RENAME, EXCHANGE/CONVERT PARTITION)."""
+    tok = tokens[idx]
+    if _is_unquoted_keyword(tok, 'RENAME') and idx + 1 < len(tokens):
+        nxt = tokens[idx + 1]
+        if _is_unquoted_keyword(nxt, 'TO') or _is_unquoted_keyword(nxt, 'AS'):
+            return _parse_sql_table_ref(tokens, idx + 2)
+        if at_clause_start and (
+            nxt.startswith(('`', '"')) or nxt.upper() not in _ALTER_NON_TABLE_RENAME_KEYWORDS
+        ):
+            return _parse_sql_table_ref(tokens, idx + 1)
+    if (
+        _is_unquoted_keyword(tok, 'EXCHANGE')
+        and idx + 4 < len(tokens)
+        and _is_unquoted_keyword(tokens[idx + 1], 'PARTITION')
+        and _is_sql_identifier_token(tokens[idx + 2])
+        and _is_unquoted_keyword(tokens[idx + 3], 'WITH')
+        and _is_unquoted_keyword(tokens[idx + 4], 'TABLE')
+    ):
+        return _parse_sql_table_ref(tokens, idx + 5)
+    if _is_unquoted_keyword(tok, 'CONVERT'):
+        if (
+            idx + 4 < len(tokens)
+            and _is_unquoted_keyword(tokens[idx + 1], 'PARTITION')
+            and _is_sql_identifier_token(tokens[idx + 2])
+            and _is_unquoted_keyword(tokens[idx + 3], 'TO')
+            and _is_unquoted_keyword(tokens[idx + 4], 'TABLE')
+        ):
+            return _parse_sql_table_ref(tokens, idx + 5)
+        if idx + 1 < len(tokens) and _is_unquoted_keyword(tokens[idx + 1], 'TABLE'):
+            ref, next_idx = _parse_sql_table_ref(tokens, idx + 2)
+            if (
+                ref is not None
+                and next_idx + 1 < len(tokens)
+                and _is_unquoted_keyword(tokens[next_idx], 'TO')
+                and _is_unquoted_keyword(tokens[next_idx + 1], 'PARTITION')
+            ):
+                return ref, next_idx + 2
+    return None, idx
+
+
+def _collect_alter_secondary_targets(
+        tokens: list[str], idx: int, default_schemas: Sequence[str], targets: _DdlAffectedTargets,
+) -> None:
+    """Collect additional physical tables targeted by ALTER TABLE clauses outside strings/parens."""
+    idx = _skip_sql_ddl_modifiers(tokens, idx)
+    paren_depth = 0
+    at_clause_start = True
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == '(':
+            paren_depth += 1
+            at_clause_start = False
+            idx += 1
+            continue
+        if tok == ')':
+            paren_depth = max(0, paren_depth - 1)
+            at_clause_start = False
+            idx += 1
+            continue
+        if paren_depth > 0:
+            idx += 1
+            continue
+        if tok == ',':
+            at_clause_start = True
+            idx += 1
+            continue
+        if not tok.startswith("'"):
+            ref, next_idx = _parse_alter_secondary_table_ref(tokens, idx, at_clause_start)
+            if ref is not None:
+                targets.add_table(ref[0], ref[1], default_schemas)
+                at_clause_start = False
+                idx = next_idx
+                continue
+        at_clause_start = False
+        idx += 1
+
+
+def _collect_drop_targets(tokens: list[str], event_schema: str, targets: _DdlAffectedTargets) -> bool:
+    if len(tokens) < 3:
+        return False
+    if _is_unquoted_keyword(tokens[1], 'DATABASE') or _is_unquoted_keyword(tokens[1], 'SCHEMA'):
+        idx = _skip_sql_ddl_modifiers(tokens, 2)
+        if idx < len(tokens) and _is_sql_identifier_token(tokens[idx]):
+            targets.schemas.add(_unescape_sql_identifier(tokens[idx]).casefold())
+            return True
+        return False
+    if not _is_unquoted_keyword(tokens[1], 'TABLE'):
+        return False
+    idx = _skip_sql_ddl_modifiers(tokens, 2)
+    found = False
+    while idx < len(tokens):
+        ref, next_idx = _parse_sql_table_ref(tokens, idx)
+        if ref is None:
+            break
+        targets.add_table(ref[0], ref[1], (event_schema,))
+        found = True
+        idx = next_idx
+        if idx < len(tokens) and tokens[idx] == ',':
+            idx += 1
+        else:
+            break
+    return found
+
+
+def _collect_rename_targets(tokens: list[str], event_schema: str, targets: _DdlAffectedTargets) -> bool:
+    if len(tokens) < 5 or not _is_unquoted_keyword(tokens[1], 'TABLE'):
+        return False
+    idx = _skip_sql_ddl_modifiers(tokens, 2)
+    found = False
+    while idx < len(tokens):
+        idx = _skip_sql_ddl_modifiers(tokens, idx)
+        old_ref, idx = _parse_sql_table_ref(tokens, idx)
+        if old_ref is None or idx >= len(tokens) or not _is_unquoted_keyword(tokens[idx], 'TO'):
+            return False
+        new_ref, idx = _parse_sql_table_ref(tokens, idx + 1)
+        if new_ref is None:
+            return False
+        targets.add_table(old_ref[0], old_ref[1], (event_schema,))
+        targets.add_table(new_ref[0], new_ref[1], (event_schema,))
+        found = True
+        if idx < len(tokens) and tokens[idx] == ',':
+            idx += 1
+        else:
+            break
+    return found
+
+
+def _collect_alter_targets(tokens: list[str], event_schema: str, targets: _DdlAffectedTargets) -> bool:
+    idx = 1
+    while idx < len(tokens) and not _is_unquoted_keyword(tokens[idx], 'TABLE'):
+        idx += 1
+    if idx >= len(tokens):
+        return False
+    idx = _skip_sql_ddl_modifiers(tokens, idx + 1)
+    primary_ref, idx = _parse_sql_table_ref(tokens, idx)
+    if primary_ref is None:
+        return False
+    targets.add_table(primary_ref[0], primary_ref[1], (event_schema,))
+    default_schemas = (event_schema, primary_ref[0]) if primary_ref[0] else (event_schema,)
+    _collect_alter_secondary_targets(tokens, idx, default_schemas, targets)
+    return True
+
+
+def _collect_ddl_statement_targets(stmt: str, event_schema: str, targets: _DdlAffectedTargets) -> bool:
+    """Extract affected physical tables or schemas from a single normalized table DDL statement."""
+    tokens = _SQL_LEX_TOKEN_RE.findall(stmt)
+    if not tokens:
+        return False
+    head = tokens[0]
+    if _is_unquoted_keyword(head, 'ALTER'):
+        return _collect_alter_targets(tokens, event_schema, targets)
+    if _is_unquoted_keyword(head, 'RENAME'):
+        return _collect_rename_targets(tokens, event_schema, targets)
+    if _is_unquoted_keyword(head, 'DROP'):
+        return _collect_drop_targets(tokens, event_schema, targets)
+    if _is_unquoted_keyword(head, 'CREATE'):
+        idx = 3 if (
+            len(tokens) > 3
+            and _is_unquoted_keyword(tokens[1], 'OR')
+            and _is_unquoted_keyword(tokens[2], 'REPLACE')
+        ) else 1
+        if idx >= len(tokens) or not _is_unquoted_keyword(tokens[idx], 'TABLE'):
+            return False
+        idx = _skip_sql_ddl_modifiers(tokens, idx + 1, allow_if_not_exists=True)
+        ref, _ = _parse_sql_table_ref(tokens, idx)
+        if ref is None:
+            return False
+        targets.add_table(ref[0], ref[1], (event_schema,))
+        return True
+    if _is_unquoted_keyword(head, 'TRUNCATE'):
+        idx = 2 if len(tokens) > 1 and _is_unquoted_keyword(tokens[1], 'TABLE') else 1
+        idx = _skip_sql_ddl_modifiers(tokens, idx)
+        ref, _ = _parse_sql_table_ref(tokens, idx)
+        if ref is None:
+            return False
+        targets.add_table(ref[0], ref[1], (event_schema,))
+        return True
+    return False
+
+
+def _ddl_affected_targets(event_schema: str, ddl_statements: list[str]) -> _DdlAffectedTargets:
+    """Return physical tables and schemas that may be affected by the given DDL statements."""
+    targets = _DdlAffectedTargets()
     for stmt in ddl_statements:
-        drop_match = _DROP_SCHEMA_RE.match(stmt)
-        if drop_match:
-            affected.update(selected_by_fold.get(_unescape_sql_identifier(drop_match.group(1)).casefold(), ()))
-            continue
-        single_match = _SINGLE_TABLE_DDL_TARGET_RE.match(stmt)
-        is_multi_drop = stmt.upper().startswith('DROP ') and ',' in stmt
-        if single_match and single_match.group(2) and not is_multi_drop and not _MULTI_TARGET_ALTER_RE.search(stmt):
-            affected.update(selected_by_fold.get(_unescape_sql_identifier(single_match.group(1)).casefold(), ()))
-            continue
-        has_unqualified = True
-        for qualifier, _ in _QUALIFIED_SQL_IDENTIFIER_RE.findall(stmt):
-            affected.update(selected_by_fold.get(_unescape_sql_identifier(qualifier).casefold(), ()))
-
-    if has_unqualified:
-        if not event_schema:
-            return set(selected_schemas)
-        affected.update(selected_by_fold.get(event_schema.casefold(), ()))
-    return affected
+        if not _collect_ddl_statement_targets(stmt, event_schema, targets):
+            if event_schema:
+                targets.schemas.add(event_schema.casefold())
+            else:
+                targets.clear_all = True
+    return targets
 
 
 def _cache_binlog_table_metadata_enabled(config: Dict[str, Any]) -> bool:
@@ -1480,27 +1741,28 @@ def _cache_binlog_table_metadata_enabled(config: Dict[str, Any]) -> bool:
 
 
 def _invalidate_table_metadata_for_query(reader: Any, event: QueryEvent, normalized_query: str) -> None:
-    """Evict cached metadata and table_map when a DDL QueryEvent may affect a selected schema."""
+    """Evict cached metadata and table_map entries only for physical tables affected by DDL."""
     cache = getattr(reader, '_table_metadata_cache', None)
     if cache is None:
         return
     ddl_statements = [stmt for stmt in _split_sql_statements(normalized_query) if _TABLE_DDL_RE.match(stmt)]
     if not ddl_statements:
         return
+    event_schema = _decode_sql_text(event.schema) if event.schema else ''
+    targets = _ddl_affected_targets(event_schema, ddl_statements)
+    if targets.is_empty():
+        return
+    for key in [k for k in cache if targets.matches(k[0], k[1])]:
+        del cache[key]
     table_map = getattr(reader, 'table_map', None)
-    allowed = getattr(reader, '_table_metadata_selected', None)
-    if allowed is not None:
-        selected_schemas = {schema for schema, _ in allowed}
-        event_schema = _decode_sql_text(event.schema) if event.schema else ''
-        affected_schemas = _ddl_affected_schemas(event_schema, ddl_statements, selected_schemas)
-        if not affected_schemas:
-            return
-        for key in [k for k in cache if k[0] in affected_schemas]:
-            del cache[key]
-    else:
-        cache.clear()
     if isinstance(table_map, dict):
-        table_map.clear()
+        for table_id in [
+            tid for tid, table_obj in table_map.items()
+            if not isinstance(getattr(table_obj, 'schema', None), str)
+            or not isinstance(getattr(table_obj, 'table', None), str)
+            or targets.matches(table_obj.schema, table_obj.table)
+        ]:
+            del table_map[table_id]
 
 
 def _reject_unsupported_query(event, streams, bookmarks, reader, transaction, engine, normalized_query=None):
@@ -1514,10 +1776,19 @@ def _reject_unsupported_query(event, streams, bookmarks, reader, transaction, en
     if matched:
         first, second = [_unescape_sql_identifier(value) if value else value for value in matched.groups()]
         database, table = (first, second) if second else (schema, first)
-        stream_id = common.generate_tap_stream_id(database, table)
+        stream_id = common.generate_tap_stream_id(database or '', table)
         # Case-equivalent names may address the selected table on lower_case_table_names sources.
-        candidates = [stream_id] if stream_id in streams else [
-            candidate for candidate in streams if candidate.casefold() == stream_id.casefold()]
+        candidates = []
+        for candidate, entry in streams.items():
+            catalog_entry = entry.get('catalog_entry') if isinstance(entry, dict) else None
+            entry_db = common.get_database_name(catalog_entry) if catalog_entry is not None else None
+            entry_table = catalog_entry.table if catalog_entry is not None else None
+            if entry_db and entry_table:
+                if (entry_db.casefold(), entry_table.casefold()) == (
+                        (database or '').casefold(), table.casefold()):
+                    candidates.append(candidate)
+            elif candidate.casefold() == stream_id.casefold():
+                candidates.append(candidate)
         if not any(not _event_already_bookmarked(
                 bookmarks.get(candidate, {}), reader.log_file, reader.log_pos, transaction, engine,
                 _event_has_end_position(event))

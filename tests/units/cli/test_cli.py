@@ -2284,3 +2284,160 @@ tap_three  tap-mysql     target_two   target-s3-csv     True       not-configure
                 'partial_sync': {'par_foo': 'PARTIAL_par_foo'}
             }
             assert actual_selected_tables == expected_selected_tables
+
+    @staticmethod
+    def _colliding_catalog(selected_first=False, selected_second=False):
+        def make_stream(schema_name, table_name, col_name, selected):
+            return {
+                'tap_stream_id': f'{schema_name}-{table_name}',
+                'stream': table_name,
+                'table_name': table_name,
+                'metadata': [
+                    {
+                        'breadcrumb': [],
+                        'metadata': {
+                            'database-name': schema_name,
+                            'selected': selected,
+                            'replication-method': 'LOG_BASED',
+                            'table-key-properties': ['id'],
+                        },
+                    },
+                    {
+                        'breadcrumb': ['properties', 'id'],
+                        'metadata': {'selected': True, 'inclusion': 'automatic'},
+                    },
+                    {
+                        'breadcrumb': ['properties', col_name],
+                        'metadata': {'selected': True, 'inclusion': 'available'},
+                    },
+                ],
+                'schema': {
+                    'type': 'object',
+                    'properties': {
+                        'id': {'type': ['null', 'integer']},
+                        col_name: {'type': ['null', 'string']},
+                    },
+                },
+            }
+
+        return {
+            'streams': [
+                make_stream('sales', 'prod-orders', 'sku', selected_first),
+                make_stream('sales-prod', 'orders', 'order_total', selected_second),
+            ]
+        }
+
+    @pytest.mark.parametrize(('sel_schema', 'sel_table'), [
+        ('sales-prod', 'orders'),
+        ('SALES-PROD', 'ORDERS'),
+    ])
+    def test_make_default_selection_disambiguates_colliding_stream_ids_by_physical_table(
+        self, tmp_path, sel_schema, sel_table
+    ):
+        selection_path = tmp_path / 'selection.json'
+        selection_path.write_text(json.dumps({
+            'selection': [{
+                'tap_stream_id': f'{sel_schema}-{sel_table}',
+                'source_schema': sel_schema,
+                'table_name': sel_table,
+                'replication_method': 'LOG_BASED',
+            }]
+        }), encoding='utf-8')
+
+        catalog = self.pipelinewise.make_default_selection(self._colliding_catalog(), str(selection_path))
+
+        assert catalog['streams'][0]['metadata'][0]['metadata']['selected'] is False
+        assert catalog['streams'][1]['metadata'][0]['metadata']['selected'] is True
+
+    def test_make_default_selection_prefers_exact_case_physical_match(self, tmp_path):
+        catalog = {
+            'streams': [
+                {
+                    'tap_stream_id': 'Sales-orders',
+                    'stream': 'orders',
+                    'table_name': 'orders',
+                    'metadata': [{'breadcrumb': [], 'metadata': {'database-name': 'Sales', 'selected': False}}],
+                    'schema': {'type': 'object', 'properties': {}},
+                },
+                {
+                    'tap_stream_id': 'sales-orders',
+                    'stream': 'orders',
+                    'table_name': 'orders',
+                    'metadata': [{'breadcrumb': [], 'metadata': {'database-name': 'sales', 'selected': False}}],
+                    'schema': {'type': 'object', 'properties': {}},
+                },
+            ]
+        }
+        selection_path = tmp_path / 'selection.json'
+        selection_path.write_text(json.dumps({
+            'selection': [{
+                'tap_stream_id': 'sales-orders',
+                'source_schema': 'sales',
+                'table_name': 'orders',
+                'replication_method': 'LOG_BASED',
+            }]
+        }), encoding='utf-8')
+
+        result = self.pipelinewise.make_default_selection(catalog, str(selection_path))
+
+        assert result['streams'][0]['metadata'][0]['metadata']['selected'] is False
+        assert result['streams'][1]['metadata'][0]['metadata']['selected'] is True
+
+    def test_merge_schemas_keeps_colliding_physical_tables_independent(self):
+        old_catalog = self._colliding_catalog(selected_first=False, selected_second=True)
+        old_catalog['streams'][0]['metadata'][2]['metadata']['selected'] = False
+        new_catalog = self._colliding_catalog(selected_first=False, selected_second=False)
+
+        merged = self.pipelinewise.merge_schemas(old_catalog, new_catalog)
+
+        assert merged['streams'][0]['metadata'][0]['metadata']['selected'] is False
+        assert merged['streams'][0]['metadata'][2]['metadata']['selected'] is False
+        assert merged['streams'][1]['metadata'][0]['metadata']['selected'] is True
+        assert merged['streams'][1]['metadata'][2]['metadata']['selected'] is True
+
+    def test_post_import_checks_reject_remaining_selected_stream_id_collisions(self, tmp_path):
+        tap = {'id': 'mysql_tap', 'primary_key_required': True, 'files': {}}
+
+        # Selecting only one of the colliding physical tables passes post-import checks.
+        single_selected = self._colliding_catalog(selected_first=False, selected_second=True)
+        assert self.pipelinewise._run_post_import_tap_checks(tap, single_selected, 'snowflake') == []
+
+        # Legacy selection.json (without source_schema/table_name) selects both colliding tables;
+        # post-import checks must catch the collision before a scheduled sync fails.
+        legacy_selection = tmp_path / 'selection.json'
+        legacy_selection.write_text(json.dumps({
+            'selection': [{'tap_stream_id': 'sales-prod-orders', 'replication_method': 'LOG_BASED'}]
+        }), encoding='utf-8')
+        colliding_selected = self.pipelinewise.make_default_selection(
+            self._colliding_catalog(), str(legacy_selection),
+        )
+        errors = self.pipelinewise._run_post_import_tap_checks(tap, colliding_selected, 'snowflake')
+        assert len(errors) == 1
+        assert 'Ambiguous tap_stream_id "sales-prod-orders"' in errors[0]
+        assert 'sales.prod-orders' in errors[0]
+        assert 'sales-prod.orders' in errors[0]
+
+    def test_get_sync_tables_preserves_hyphenated_source_schema_from_selection(self, tmp_path):
+        selection_path = tmp_path / 'selection.json'
+        properties_path = tmp_path / 'properties.json'
+        selection_path.write_text(json.dumps({
+            'selection': [{
+                'tap_stream_id': 'sales-prod-orders',
+                'source_schema': 'sales-prod',
+                'table_name': 'orders',
+                'replication_method': 'LOG_BASED',
+            }]
+        }), encoding='utf-8')
+        properties_path.write_text(
+            json.dumps(self._colliding_catalog(selected_first=False, selected_second=True)),
+            encoding='utf-8',
+        )
+        self.pipelinewise.tap = {'files': {
+            'selection': str(selection_path),
+            'properties': str(properties_path),
+        }}
+
+        assert self.pipelinewise._get_sync_tables_setting_from_selection_file(None) == {
+            'full_sync': ['sales-prod.orders'],
+            'partial_sync': {},
+        }

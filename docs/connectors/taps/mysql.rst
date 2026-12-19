@@ -212,13 +212,26 @@ Operational notes
   pairs. Table-map identity updates and standalone statement boundaries remain
   intact. For selected tables, it caches column metadata per
   ``(schema, table)`` and active ``table_id`` across binlog rotations for the
-  run. Every binlog file transition clears ``table_id`` mappings. Stream
-  reconnects reset ``table_id`` mappings, cached metadata, and the metadata
-  control connection. Table DDL affecting a selected schema clears
-  ``table_id`` mappings and evicts cached metadata for the affected schema.
-  Any new ``table_id`` also forces a fresh metadata lookup. Leaving the
-  setting unset or ``false`` keeps the existing per-rotation lookup behaviour.
-  No server setting change is needed.
+  run. Every binlog file transition clears ``table_id`` mappings, and a
+  ``table_id`` reused by a different physical table drops its prior mapping
+  before decoding. Stream reconnects reset ``table_id`` mappings, cached
+  metadata, and the metadata control connection. Table DDL evicts cached
+  metadata and ``table_id`` mappings only for the physical tables affected by
+  that statement (or the dropped schema on ``DROP DATABASE``/``DROP SCHEMA``),
+  leaving unaffected tables in the same schema intact. Any new ``table_id``
+  also forces a fresh metadata lookup. Leaving the setting unset or ``false``
+  keeps the existing per-rotation lookup behaviour. No server setting change is
+  needed.
+- PipelineWise carries physical ``(source_schema, table_name)`` through
+  ``selection.json``, catalog selection, and ``tap-mysql`` catalog resolution
+  so an unselected table sharing a ``tap_stream_id`` (such as
+  ``sales.prod-orders`` alongside ``sales-prod.orders``) does not affect
+  replication. Selecting two distinct tables with the same ``tap_stream_id`` in
+  one tap is rejected during ``validate``, ``import_config``, ``discover_tap``,
+  and binlog startup. Run ``import_config`` to refresh an older
+  ``selection.json`` when only one table is configured in YAML. When both
+  tables are configured, remove or rename one table, or split them into
+  separate taps.
 - PipelineWise retries a lost file/position connection twice from
   target-acknowledged state, waiting 30 seconds before the second attempt and
   60 seconds before the third. Recoverable disconnects log warnings; a

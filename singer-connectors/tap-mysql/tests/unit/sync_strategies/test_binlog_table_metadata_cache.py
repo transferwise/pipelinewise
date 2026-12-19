@@ -7,14 +7,17 @@ import pytest
 from pymysql.protocol import MysqlPacket
 from pymysqlreplication.constants import (
     FIELD_TYPE,
+    MARIADB_GTID_EVENT,
     QUERY_EVENT,
     ROTATE_EVENT,
     TABLE_MAP_EVENT,
     WRITE_ROWS_EVENT_V2,
+    XID_EVENT,
 )
 from pymysqlreplication.event import QueryEvent
-from singer import CatalogEntry, RecordMessage, Schema
+from singer import Catalog, CatalogEntry, RecordMessage, Schema
 
+import tap_mysql
 from tap_mysql.sync_strategies import binlog
 
 
@@ -96,6 +99,14 @@ def _query_packet(query: str, log_pos: int, schema: str = 'db') -> MysqlPacket:
     return _packet(QUERY_EVENT, body, log_pos)
 
 
+def _mariadb_gtid_packet(seq_no: int, log_pos: int, domain_id: int = 0, flags: int = 0) -> MysqlPacket:
+    return _packet(MARIADB_GTID_EVENT, struct.pack('<QIB', seq_no, domain_id, flags), log_pos)
+
+
+def _xid_packet(xid: int, log_pos: int) -> MysqlPacket:
+    return _packet(XID_EVENT, struct.pack('<Q', xid), log_pos)
+
+
 def _eof_packet() -> MysqlPacket:
     return MysqlPacket(b'\xfe\x00\x00\x02\x00', 'utf8')
 
@@ -174,19 +185,35 @@ def _make_reader(
     return reader
 
 
-def _stream_entry(schema: str, table: str) -> CatalogEntry:
+def _stream_entry(schema: str, table: str, extra_int_columns: tuple[str, ...] = ()) -> CatalogEntry:
     stream_id = f'{schema}-{table}'
+    properties = {
+        'id': Schema(type=['integer'], inclusion='automatic'),
+        **{col: Schema(type=['null', 'integer'], inclusion='available') for col in extra_int_columns},
+        '_sdc_deleted_at': Schema(type=['null', 'string'], format='date-time'),
+    }
+    column_meta = [
+        {'breadcrumb': ['properties', 'id'], 'metadata': {
+            'selected': True, 'selected-by-default': True, 'inclusion': 'automatic',
+        }},
+        *[
+            {'breadcrumb': ['properties', col], 'metadata': {
+                'selected': True, 'selected-by-default': True, 'inclusion': 'available',
+            }}
+            for col in extra_int_columns
+        ],
+    ]
     return CatalogEntry(
         table=table,
         stream=stream_id,
         tap_stream_id=stream_id,
-        schema=Schema(properties={
-            'id': Schema(type=['integer']),
-            '_sdc_deleted_at': Schema(type=['null', 'string'], format='date-time'),
-        }),
+        schema=Schema(properties=properties),
         metadata=[{'breadcrumb': [], 'metadata': {
-            'database-name': schema, 'table-key-properties': ['id'],
-        }}],
+            'database-name': schema,
+            'table-key-properties': ['id'],
+            'selected': True,
+            'replication-method': 'LOG_BASED',
+        }}, *column_meta],
     )
 
 
@@ -923,3 +950,266 @@ def test_normalize_sql_preserves_escaped_single_quoted_strings_and_boundary_matc
         last_boundary,
     )
     assert (tx_start, tx_open, last_boundary) == (None, False, 180)
+
+
+@pytest.mark.parametrize('use_gtid', [False, True])
+def test_unrelated_same_schema_ddl_preserves_pre_ddl_backlog_column_order(use_gtid: bool):
+    """Lagging pre-DDL backlog rows must keep their loaded layout when another table in the same schema is altered."""
+    calls: list[tuple[str, str]] = []
+    pre_ddl_columns = [_column('id', 1), _column('debit', 2), _column('credit', 3)]
+    post_ddl_columns = [_column('id', 1), _column('credit', 2), _column('debit', 3)]
+    metadata_by_table = {
+        ('db', 'orders'): list(pre_ddl_columns),
+    }
+
+    def tx_packets(seq: int, start_pos: int, row: list[int], flags: int = 0) -> list[MysqlPacket]:
+        if use_gtid:
+            return [
+                _mariadb_gtid_packet(seq, log_pos=start_pos, flags=flags),
+                _table_map_packet(10, 'db', 'orders', 3, log_pos=start_pos + 10),
+                _write_rows_packet(10, row, log_pos=start_pos + 20, flags=1),
+                _xid_packet(seq, log_pos=start_pos + 30),
+            ]
+        return [
+            _table_map_packet(10, 'db', 'orders', 3, log_pos=start_pos + 10),
+            _write_rows_packet(10, row, log_pos=start_pos + 20, flags=1),
+        ]
+
+    def ddl_packets(seq: int, start_pos: int, sql: str) -> list[MysqlPacket]:
+        if use_gtid:
+            return [
+                _mariadb_gtid_packet(seq, log_pos=start_pos, flags=1),
+                _query_packet(sql, schema='db', log_pos=start_pos + 10),
+            ]
+        return [_query_packet(sql, schema='db', log_pos=start_pos + 10)]
+
+    packets: list[MysqlPacket] = []
+    if use_gtid:
+        packets.append(_rotate_packet('mysql-bin.000001', 4, log_pos=4, timestamp=0))
+    # Row 1 (pre-DDL): debit=30, credit=90.
+    packets.extend(tx_packets(2, 100, [1, 30, 90]))
+    # Unrelated DDL on another table in the SAME schema while the live source has already reordered orders.
+    packets.extend(ddl_packets(3, 140, 'ALTER TABLE audit ADD COLUMN extra INT'))
+    # Row 2 (still pre-DDL in same binlog file): debit=30, credit=90.
+    packets.extend(tx_packets(4, 180, [2, 30, 90]))
+    # Binlog rotation before the orders DDL reaches the stream; table_id=10 stays cached with pre-DDL layout.
+    packets.append(_rotate_packet('mysql-bin.000002', 4, log_pos=220))
+    # Row 3 (still pre-DDL in next binlog file): debit=30, credit=90.
+    packets.extend(tx_packets(5, 240, [3, 30, 90]))
+    # Actual DDL for db.orders arrives in the binlog, followed by post-DDL row 4 (wire order: id, credit, debit).
+    packets.extend(ddl_packets(6, 280, 'ALTER TABLE orders MODIFY COLUMN credit INT AFTER id'))
+    packets.extend(tx_packets(7, 320, [4, 90, 30]))
+    packets.append(_eof_packet())
+
+    entry = _stream_entry('db', 'orders', extra_int_columns=('debit', 'credit'))
+    streams = binlog.generate_streams_map([entry])
+    bookmark = {'log_file': 'mysql-bin.000001', 'log_pos': 4, 'version': 1}
+    if use_gtid:
+        bookmark.update(gtid='0-1-1', gtid_complete=True)
+    state = {'bookmarks': {'db-orders': bookmark}}
+
+    # Inject a real reader with synthetic packets through sync_binlog_stream; flip live metadata to the
+    # post-DDL order as soon as row 1 has loaded, before the unrelated ALTER TABLE audit arrives.
+    real_create = binlog.create_binlog_stream_reader
+
+    def fake_wrapper(**kwargs):
+        if kwargs.get('db') == 'information_schema':
+            return _FakeControlConnection(metadata_by_table, calls)
+        raise AssertionError('Stream connection should be injected in unit tests')
+
+    def create_synthetic_reader(cfg, log_file, log_pos, gtid_pos):
+        with patch.object(binlog, 'make_connection_wrapper', return_value=fake_wrapper):
+            reader = real_create(cfg, log_file, log_pos, gtid_pos)
+        reader._stream_connection = _FakeStreamConnection(packets)
+        reader._BinLogStreamReader__connected_stream = True
+        original_fetchone = reader.fetchone
+
+        def lagging_source_fetchone():
+            event = original_fetchone()
+            if hasattr(event, 'rows') and event.rows and event.rows[0]['values'].get('id') == 1:
+                metadata_by_table[('db', 'orders')] = list(post_ddl_columns)
+            return event
+
+        reader.fetchone = lagging_source_fetchone
+        return reader
+
+    emitted = []
+    config = {
+        'engine': 'mariadb',
+        'use_gtid': use_gtid,
+        'server_id': 123,
+        'cache_binlog_table_metadata': True,
+    }
+    end_pos = 350 if use_gtid else 340
+    with (
+        patch.object(binlog, 'verify_binlog_config'),
+        patch.object(binlog, 'calculate_bookmark', return_value=('mysql-bin.000001', 4)),
+        patch.object(binlog, 'recover_legacy_binlog_checkpoint', return_value=4),
+        patch.object(binlog, 'create_binlog_stream_reader', side_effect=create_synthetic_reader),
+        patch.object(binlog, 'fetch_current_log_file_and_pos', return_value=('mysql-bin.000002', end_pos)),
+        patch.object(binlog.singer, 'write_message', side_effect=emitted.append),
+    ):
+        binlog.sync_binlog_stream(None, config, streams, state)
+
+    records = [
+        {k: msg.record[k] for k in ('id', 'debit', 'credit')}
+        for msg in emitted if isinstance(msg, RecordMessage)
+    ]
+    assert records == [
+        {'id': 1, 'debit': 30, 'credit': 90},
+        {'id': 2, 'debit': 30, 'credit': 90},
+        {'id': 3, 'debit': 30, 'credit': 90},
+        {'id': 4, 'debit': 30, 'credit': 90},
+    ]
+    # Lookups: once for pre-DDL orders, and once after ALTER TABLE orders (never for ALTER TABLE audit).
+    assert calls == [('db', 'orders'), ('db', 'orders')]
+    assert state['bookmarks']['db-orders']['log_file'] == 'mysql-bin.000002'
+    assert state['bookmarks']['db-orders']['log_pos'] == end_pos
+    if use_gtid:
+        assert state['bookmarks']['db-orders']['gtid'] == '0-1-7'
+
+
+def test_table_scoped_ddl_evicts_only_targeted_tables_and_handles_drop_database_and_packet_mismatch():
+    calls: list[tuple[str, str]] = []
+    metadata_by_table = {
+        ('db', 'orders'): [_column('id', 1)],
+        ('db', 'payments'): [_column('id', 1)],
+        ('db2', 'customers'): [_column('id', 1)],
+    }
+    packets = [
+        _table_map_packet(10, 'db', 'orders', 1, log_pos=100),
+        _table_map_packet(11, 'db', 'payments', 1, log_pos=110),
+        _table_map_packet(12, 'db2', 'customers', 1, log_pos=120),
+        # Unrelated DDL on audit (including string comment and column named rename) must keep orders & payments.
+        _query_packet("ALTER TABLE audit CHANGE rename payments INT COMMENT 'RENAME TO orders'", log_pos=130),
+        _table_map_packet(10, 'db', 'orders', 1, log_pos=140),
+        _table_map_packet(11, 'db', 'payments', 1, log_pos=150),
+        # Multi-table DROP evicts only db.orders; db.payments stays cached and mapped.
+        _query_packet('DROP TABLE IF EXISTS db.staging, db.orders RESTRICT', schema='db', log_pos=160),
+        _table_map_packet(10, 'db', 'orders', 2, log_pos=170),
+        _table_map_packet(11, 'db', 'payments', 1, log_pos=180),
+        # Packet-level table_id reuse without any DDL QueryEvent (e.g. sql_log_bin=0): table_id 13 moves
+        # from unselected db.staging to selected db.orders without inheriting placeholder columns.
+        _table_map_packet(13, 'db', 'staging', 1, log_pos=190),
+        _table_map_packet(13, 'db', 'orders', 2, log_pos=200),
+        _write_rows_packet(13, [7, 8], log_pos=205),
+        # DROP DATABASE db evicts db.* without touching db2.customers.
+        _query_packet('DROP DATABASE IF EXISTS db', schema='', log_pos=210),
+        _table_map_packet(11, 'db', 'payments', 2, log_pos=220),
+        _table_map_packet(12, 'db2', 'customers', 1, log_pos=230),
+        _eof_packet(),
+    ]
+    entry_orders = _stream_entry('db', 'orders', extra_int_columns=('extra',))
+    entry_payments = _stream_entry('db', 'payments')
+    entry_customers = _stream_entry('db2', 'customers')
+    streams = binlog.generate_streams_map([entry_orders, entry_payments, entry_customers])
+    state = {'bookmarks': {
+        sid: {'log_file': 'mysql-bin.000001', 'log_pos': 4, 'version': 1} for sid in streams
+    }}
+    reader = _make_reader(
+        packets, metadata_by_table, calls, selected_tables=binlog._selected_binlog_table_pairs(streams),
+    )
+
+    original_fetchone = reader.fetchone
+
+    def advancing_fetchone():
+        event = original_fetchone()
+        if isinstance(event, QueryEvent) and event.query.startswith('DROP TABLE'):
+            metadata_by_table[('db', 'orders')] = [_column('id', 1), _column('extra', 2)]
+        elif isinstance(event, QueryEvent) and event.query.startswith('DROP DATABASE'):
+            metadata_by_table[('db', 'payments')] = [_column('id', 1), _column('amount', 2)]
+        return event
+
+    reader.fetchone = advancing_fetchone
+
+    emitted = []
+    with patch.object(binlog.singer, 'write_message', side_effect=emitted.append):
+        binlog._run_binlog_sync(
+            None, reader, streams, state, {'engine': 'mariadb', 'use_gtid': False}, 'mysql-bin.000001', 230,
+        )
+
+    records = [(msg.stream, msg.record) for msg in emitted if isinstance(msg, RecordMessage)]
+    assert records == [('db-orders', {'id': 7, 'extra': 8})]
+    assert 13 not in reader.table_map
+    assert [col.name for col in reader.table_map[11].columns] == ['id', 'amount']
+    assert [col.name for col in reader.table_map[12].columns] == ['id']
+    assert calls == [
+        ('db', 'orders'),
+        ('db', 'payments'),
+        ('db2', 'customers'),
+        ('db', 'orders'),  # after DROP TABLE db.orders
+        ('db', 'orders'),  # new table_id=13 after packet mismatch eviction
+        ('db', 'payments'),  # after DROP DATABASE db (db2.customers stayed cached)
+    ]
+
+
+@pytest.mark.parametrize('cache_metadata', [False, True])
+def test_unselected_colliding_sibling_table_does_not_block_binlog_sync(cache_metadata: bool):
+    """Selecting only sales-prod.orders works even when sales.prod-orders exists on the source."""
+    calls: list[tuple[str, str]] = []
+    metadata_by_table = {
+        ('sales-prod', 'orders'): [_column('id', 1), _column('order_total', 2)],
+        ('sales', 'prod-orders'): [_column('id', 1), _column('sku', 2)],
+    }
+    selected_entry = _stream_entry('sales-prod', 'orders', extra_int_columns=('order_total',))
+    unselected_entry = _stream_entry('sales', 'prod-orders', extra_int_columns=('sku',))
+    selected_entry.schema.properties.pop('_sdc_deleted_at', None)
+    unselected_entry.schema.properties.pop('_sdc_deleted_at', None)
+    unselected_entry.metadata[0]['metadata']['selected'] = False
+    # Live discovery orders 'sales' before 'sales-prod' (alphabetical ORDER BY table_schema, table_name).
+    discovered_catalog = Catalog([unselected_entry, selected_entry])
+    input_catalog = Catalog([unselected_entry, selected_entry])
+
+    state = {'bookmarks': {'sales-prod-orders': {'log_file': 'mysql-bin.000001', 'log_pos': 4, 'version': 1}}}
+    config = {
+        'engine': 'mariadb',
+        'use_gtid': False,
+        'server_id': 123,
+        'cache_binlog_table_metadata': cache_metadata,
+    }
+    with patch.object(tap_mysql, '_discover_catalog', return_value=discovered_catalog):
+        binlog_catalog = tap_mysql.get_binlog_streams(None, input_catalog, config, state)
+
+    assert len(binlog_catalog.streams) == 1
+    assert binlog_catalog.streams[0].table == 'orders'
+    assert binlog.common.get_database_name(binlog_catalog.streams[0]) == 'sales-prod'
+    assert 'order_total' in binlog_catalog.streams[0].schema.properties
+    assert 'sku' not in binlog_catalog.streams[0].schema.properties
+
+    streams = binlog.generate_streams_map(binlog_catalog.streams)
+    packets = [
+        _table_map_packet(10, 'sales-prod', 'orders', 2, log_pos=100),
+        _write_rows_packet(10, [1, 500], log_pos=120),
+        # Unselected colliding table writes and even TRUNCATE must be ignored.
+        _table_map_packet(11, 'sales', 'prod-orders', 2, log_pos=140),
+        _write_rows_packet(11, [2, 999], log_pos=160),
+        _query_packet('TRUNCATE TABLE `sales`.`prod-orders`', schema='sales', log_pos=180),
+        _eof_packet(),
+    ]
+    reader = _make_reader(
+        packets,
+        metadata_by_table,
+        calls,
+        selected_tables=binlog._selected_binlog_table_pairs(streams) if cache_metadata else None,
+        cache_metadata=cache_metadata,
+    )
+
+    emitted = []
+    with (
+        patch.object(binlog, 'verify_binlog_config'),
+        patch.object(binlog, 'calculate_bookmark', return_value=('mysql-bin.000001', 4)),
+        patch.object(binlog, 'recover_legacy_binlog_checkpoint', return_value=4),
+        patch.object(binlog, 'create_binlog_stream_reader', return_value=reader),
+        patch.object(binlog, 'fetch_current_log_file_and_pos', return_value=('mysql-bin.000001', 180)),
+        patch.object(binlog.singer, 'write_message', side_effect=emitted.append),
+    ):
+        binlog.sync_binlog_stream(None, config, streams, state)
+
+    records = [
+        (msg.stream, msg.record) for msg in emitted if isinstance(msg, RecordMessage)
+    ]
+    assert records == [('sales-prod-orders', {'id': 1, 'order_total': 500})]
+    if cache_metadata:
+        assert calls == [('sales-prod', 'orders')]
+    else:
+        assert calls == [('sales-prod', 'orders'), ('sales', 'prod-orders')]
