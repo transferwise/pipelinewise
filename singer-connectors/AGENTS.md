@@ -100,6 +100,18 @@ plaintext-upload and encryption-exclusion recipe is in
   each stream's acknowledged history. Preserve complete GTID sets and replay
   fences; only new complete-history captures may set `gtid_complete: true`.
   Test interrupted large transactions on both MySQL and MariaDB.
+- MySQL `information_schema.columns` returns the source's live schema, never
+  the historical schema at an older binlog position. Over-evicting an unrelated
+  table's `reader.table_map` or metadata cache on DDL in a lagging sync decodes
+  pre-DDL rows against a later column layout and silently corrupts values.
+  Scope DDL invalidation to affected physical `(schema, table)` pairs and test
+  lagging pre-DDL backlogs in both GTID and file/position modes.
+- `tap_stream_id` is lossy when schema or table names contain hyphens (e.g.
+  `sales-prod.orders` vs `sales.prod-orders`). Carry physical `(schema, table)`
+  identity across `selection.json`, catalog resolution, and connector routing;
+  verify stream-collision guards and documented YAML workarounds across the
+  full `YAML -> Config -> selection.json -> discover/merge_schemas -> connector`
+  path, including default-off configurations.
 
 ## Snowflake traps
 
