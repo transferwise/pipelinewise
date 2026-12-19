@@ -1,3 +1,14 @@
+0.104.0 (2026-12-19)
+--------------------
+
+- Add the optional `tap-mysql` setting `db_conn.cache_binlog_table_metadata` (default `false`). When enabled, `tap-mysql` skips `information_schema.columns` lookups for unselected tables and caches selected-table column metadata per `(schema, table)` and active `table_id` across binlog rotations.
+- Scope `tap-mysql` binlog DDL invalidation to the physical tables affected by the statement (or the dropped schema on `DROP DATABASE`/`DROP SCHEMA`), preserving cached metadata and `table_id` mappings for unaffected tables in the same schema. Binlog file transitions, `table_id` table-identity mismatches, stream reconnects, and changed `table_id` values also refresh mappings and cached metadata. See [MySQL/MariaDB operational notes](docs/connectors/taps/mysql.rst#operational-notes).
+- Carry physical `(source_schema, table_name)` through `selection.json`, catalog merging, stream selection, `tap_info`, FastSync selection lookup, and `tap-mysql` catalog resolution. An unselected table sharing a `tap_stream_id` (such as `sales.prod-orders` beside `sales-prod.orders`) is no longer selected or resolved.
+- Reject remaining `tap_stream_id` collisions during `validate`, `import_config`, and `discover_tap`, match exact `(schema, table)` pairs during `tap-mysql` binlog row and `TRUNCATE` handling, and keep the runtime `ValueError` guard in `generate_streams_map()`.
+- Share normalised transaction start and end recognition across `tap-mysql` binlog checkpoint tracking and legacy bookmark boundary recovery.
+- Keep existing per-rotation lookup behaviour on existing taps by default. Opt in per tap with `db_conn.cache_binlog_table_metadata: true` without state or server configuration changes.
+- Recover from an `Ambiguous binlog tap_stream_id` or import collision error on upgrade by running `import_config` to refresh `selection.json` when YAML selects only one table. When YAML selects both colliding tables, remove or rename one of them, or split them into separate taps.
+
 0.103.6 (2026-12-11)
 --------------------
 

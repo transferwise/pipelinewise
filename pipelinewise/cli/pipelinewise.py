@@ -108,6 +108,99 @@ def _is_retryable_mysql_disconnect(
         return False
 
 
+def _stream_table_metadata(stream: Dict) -> Dict:
+    for meta in stream.get('metadata', []):
+        if isinstance(meta, dict) and meta.get('breadcrumb') == []:
+            return meta.get('metadata') or {}
+    return {}
+
+
+def _stream_physical_pair(stream: Dict) -> Optional[Tuple[str, str]]:
+    table_meta = _stream_table_metadata(stream)
+    schema_name = table_meta.get('schema-name') or table_meta.get('database-name')
+    table_name = stream.get('table_name')
+    if isinstance(schema_name, str) and schema_name and isinstance(table_name, str) and table_name:
+        return (schema_name, table_name)
+    return None
+
+
+def _selection_physical_pair(sel: Dict) -> Optional[Tuple[str, str]]:
+    schema_name = sel.get('source_schema')
+    table_name = sel.get('table_name')
+    if isinstance(schema_name, str) and schema_name and isinstance(table_name, str) and table_name:
+        return (schema_name, table_name)
+    return None
+
+
+def _selection_matches_stream(
+    sel: Dict,
+    stream: Dict,
+    discovered_exact_pairs: Optional[set[Tuple[str, str]]] = None,
+) -> bool:
+    tap_stream_id = stream.get('tap_stream_id')
+    sel_stream_id = sel.get('tap_stream_id')
+    if not isinstance(tap_stream_id, str) or not isinstance(sel_stream_id, str):
+        return False
+    if tap_stream_id.lower() != sel_stream_id.lower():
+        return False
+    sel_pair = _selection_physical_pair(sel)
+    stream_pair = _stream_physical_pair(stream)
+    if sel_pair is not None and stream_pair is not None:
+        if discovered_exact_pairs is not None and sel_pair in discovered_exact_pairs:
+            return stream_pair == sel_pair
+        return (
+            stream_pair[0].lower() == sel_pair[0].lower()
+            and stream_pair[1].lower() == sel_pair[1].lower()
+        )
+    return True
+
+
+def _find_selected_stream_id_collisions(streams: List[Dict]) -> List[str]:
+    """Return error messages when multiple selected streams share a colliding tap_stream_id."""
+    errors: List[str] = []
+    seen_exact: Dict[str, Optional[Tuple[str, str]]] = {}
+    seen_folded: Dict[str, Tuple[str, Optional[Tuple[str, str]]]] = {}
+
+    for stream in streams:
+        if not isinstance(stream, dict):
+            continue
+        if not _stream_table_metadata(stream).get('selected', False):
+            continue
+        tap_stream_id = stream.get('tap_stream_id')
+        if not isinstance(tap_stream_id, str):
+            continue
+        physical_pair = _stream_physical_pair(stream)
+        label = f'{physical_pair[0]}.{physical_pair[1]}' if physical_pair else tap_stream_id
+
+        if tap_stream_id in seen_exact:
+            prev_pair = seen_exact[tap_stream_id]
+            prev_label = f'{prev_pair[0]}.{prev_pair[1]}' if prev_pair else tap_stream_id
+            errors.append(
+                f'Ambiguous tap_stream_id "{tap_stream_id}" selected by multiple tables: '
+                f'{prev_label} and {label}. Re-run import_config to refresh selection metadata, '
+                'remove or rename one of the colliding tables, or split them into separate taps.'
+            )
+            continue
+        seen_exact[tap_stream_id] = physical_pair
+
+        folded_id = tap_stream_id.casefold()
+        prev_entry = seen_folded.get(folded_id)
+        if prev_entry is not None and physical_pair is not None and prev_entry[1] is not None:
+            prev_id, prev_pair = prev_entry
+            if (prev_pair[0].casefold(), prev_pair[1].casefold()) != (
+                physical_pair[0].casefold(), physical_pair[1].casefold()
+            ):
+                errors.append(
+                    f'Ambiguous tap_stream_id "{prev_id}" / "{tap_stream_id}" selected by multiple tables: '
+                    f'{prev_pair[0]}.{prev_pair[1]} and {label}. Re-run import_config to refresh selection metadata, '
+                    'remove or rename one of the colliding tables, or split them into separate taps.'
+                )
+                continue
+        seen_folded[folded_id] = (tap_stream_id, physical_pair)
+
+    return errors
+
+
 class PipelineWise:
     """PipelineWise main Class"""
 
@@ -625,12 +718,18 @@ class PipelineWise:
             old_streams = old_schema['streams']
             for new_stream_idx, new_stream in enumerate(new_streams):
                 new_tap_stream_id = new_stream['tap_stream_id']
+                new_pair = _stream_physical_pair(new_stream)
 
                 old_stream = next(
                     (
                         item
                         for item in old_streams
                         if item['tap_stream_id'] == new_tap_stream_id
+                        and (
+                            new_pair is None
+                            or _stream_physical_pair(item) is None
+                            or _stream_physical_pair(item) == new_pair
+                        )
                     ),
                     None,
                 )
@@ -823,14 +922,15 @@ class PipelineWise:
             selection = tap_selection['selection']
 
             streams = schema['streams']
+            discovered_exact_pairs = {
+                pair for stream in streams
+                if (pair := _stream_physical_pair(stream)) is not None
+            }
             for stream_idx, stream in enumerate(streams):
                 tap_stream_id = stream.get('tap_stream_id')
                 tap_stream_sel = None
                 for sel in selection:
-                    if (
-                        'tap_stream_id' in sel
-                        and tap_stream_id.lower() == sel['tap_stream_id'].lower()
-                    ):
+                    if _selection_matches_stream(sel, stream, discovered_exact_pairs):
                         tap_stream_sel = sel
 
                 # Find table specific metadata entries in the old and new streams
@@ -1016,9 +1116,6 @@ class PipelineWise:
 
         # Make selection from selection.json if exists
         try:
-            schema_with_diff = self.make_default_selection(
-                schema_with_diff, tap_selection_file
-            )
             schema_with_diff = utils.delete_keys_from_dict(
                 self.make_default_selection(schema_with_diff, tap_selection_file),
                 # Removing multipleOf json schema validations from properties.json,
@@ -2957,11 +3054,22 @@ class PipelineWise:
             selection = json.load(selection_file)
         with open(os.path.join(tap_dir, 'properties.json'), encoding='utf-8') as catalog_file:
             catalog = json.load(catalog_file)
-        streams = {stream['tap_stream_id'].lower(): stream for stream in catalog['streams']}
-        missing_streams = [
-            item['tap_stream_id'] for item in selection['selection']
-            if item['tap_stream_id'].lower() not in streams
-        ]
+        catalog_streams = catalog['streams']
+        discovered_exact_pairs = {
+            pair for stream in catalog_streams
+            if (pair := _stream_physical_pair(stream)) is not None
+        }
+        matched_streams = []
+        missing_streams = []
+        for item in selection['selection']:
+            stream = next(
+                (s for s in catalog_streams if _selection_matches_stream(item, s, discovered_exact_pairs)),
+                None,
+            )
+            if stream is None:
+                missing_streams.append(item['tap_stream_id'])
+            else:
+                matched_streams.append((item, stream))
         if missing_streams:
             self.logger.error(
                 'Selected streams are missing from the catalog for %s: %s. '
@@ -2972,8 +3080,7 @@ class PipelineWise:
             raise SystemExit(1)
 
         selected_tables = {}
-        for item in selection['selection']:
-            stream = streams[item['tap_stream_id'].lower()]
+        for item, stream in matched_streams:
             table_metadata = next(meta['metadata'] for meta in stream['metadata'] if meta['breadcrumb'] == [])
             schema_name = table_metadata.get('schema-name') or table_metadata['database-name']
             selected_tables.setdefault(schema_name, {})[stream['table_name']] = {
@@ -3253,8 +3360,11 @@ TAP RUN SUMMARY
         if error:
             errors.append(error)
 
+        streams = catalog.get('streams', catalog)
+        errors.extend(_find_selected_stream_id_collisions(streams))
+
         # Foreach stream (table) in the original properties
-        for stream_idx, stream in enumerate(catalog.get('streams', catalog)):
+        for stream_idx, stream in enumerate(streams):
             # Collect required properties from the properties file
             tap_stream_id = stream.get('tap_stream_id')
             metadata = stream.get('metadata', [])
@@ -3328,7 +3438,12 @@ TAP RUN SUMMARY
             catalog_tables = fastsync_utils.get_tables_from_properties(properties)
         if selection:
             for table in selection:
-                table_name = self._get_fixed_name_of_table(table['tap_stream_id'])
+                selection_pair = _selection_physical_pair(table)
+                table_name = (
+                    f'{selection_pair[0]}.{selection_pair[1]}'
+                    if selection_pair is not None
+                    else self._get_fixed_name_of_table(table['tap_stream_id'])
+                )
                 if tables is None and table_name not in catalog_tables:
                     continue
                 if tables_list is None or table_name in tables_list:

@@ -445,6 +445,21 @@ def _with_live_column_types(saved_metadata, discovered_metadata, columns):
     return metadata.to_list(resolved)
 
 
+def _find_discovered_stream(discovered_catalog, catalog_entry):
+    """Match a selected catalog entry by physical (schema, table) before falling back to tap_stream_id."""
+    database_name = common.get_database_name(catalog_entry)
+    table_name = catalog_entry.table
+    if database_name and table_name:
+        for stream in discovered_catalog.streams:
+            if common.get_database_name(stream) == database_name and stream.table == table_name:
+                return stream
+        # When live discovery carries physical (schema, table) identity and none match, the selected
+        # table does not exist; falling back to tap_stream_id would resolve a colliding sibling table.
+        if any(common.get_database_name(stream) and stream.table for stream in discovered_catalog.streams):
+            return None
+    return discovered_catalog.get_stream(catalog_entry.tap_stream_id)
+
+
 def resolve_catalog(discovered_catalog, streams_to_sync, decimal_target=None):
     result = Catalog(streams=[])
 
@@ -454,7 +469,7 @@ def resolve_catalog(discovered_catalog, streams_to_sync, decimal_target=None):
         catalog_metadata = metadata.to_map(catalog_entry.metadata)
         replication_key = catalog_metadata.get((), {}).get('replication-key')
 
-        discovered_table = discovered_catalog.get_stream(catalog_entry.tap_stream_id)
+        discovered_table = _find_discovered_stream(discovered_catalog, catalog_entry)
         database_name = common.get_database_name(catalog_entry)
 
         if not discovered_table:
