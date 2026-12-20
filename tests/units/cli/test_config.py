@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import pytest
+import yaml
 
 from pipelinewise import cli
 from pipelinewise.cli.config import Config
@@ -173,6 +174,74 @@ class TestConfig:
 
         with pytest.raises(InvalidConfigException, match=setting):
             Config.validate_snowflake_decimal_versioning(tap, target)
+
+    @staticmethod
+    def _load_yaml_project(tmp_path, target, *taps):
+        (tmp_path / 'target_test.yml').write_text(yaml.safe_dump(target), encoding='utf-8')
+        for tap in taps:
+            (tmp_path / f'tap_{tap["id"]}.yml').write_text(yaml.safe_dump(tap), encoding='utf-8')
+        return Config.from_yamls(str(tmp_path / 'runtime'), str(tmp_path))
+
+    def test_delete_in_merge_is_inherited_per_snowflake_tap(self, tmp_path):
+        """Only taps setting the option pass it to their shared Snowflake target."""
+        enabled_tap = self._table_format_tap(id='enabled', type='tap-salesforce', delete_in_merge=True)
+        disabled_tap = self._table_format_tap(id='disabled', delete_in_merge=False)
+        default_tap = self._table_format_tap(id='default')
+        target = self._table_format_target()
+        config = self._load_yaml_project(tmp_path, target, enabled_tap, disabled_tap, default_tap)
+
+        config.save()
+
+        target_dir = tmp_path / 'runtime' / target['id']
+        assert 'delete_in_merge' not in cli.utils.load_json(str(target_dir / 'config.json'))
+        for tap_id, expected in (('enabled', True), ('disabled', False), ('default', None)):
+            tap_dir = target_dir / tap_id
+            inheritable = cli.utils.load_json(str(tap_dir / 'inheritable_config.json'))
+            if expected is None:
+                assert 'delete_in_merge' not in inheritable
+            else:
+                assert inheritable['delete_in_merge'] is expected
+            assert 'delete_in_merge' not in cli.utils.load_json(str(tap_dir / 'config.json'))
+
+    @pytest.mark.parametrize('value', [None, 0, 1, 'false', [], {}])
+    def test_delete_in_merge_rejects_non_booleans(self, tmp_path, value):
+        tap = self._table_format_tap(delete_in_merge=value)
+
+        with pytest.raises(InvalidConfigException) as error:
+            self._load_yaml_project(tmp_path, self._table_format_target(), tap)
+
+        assert list(error.value.__cause__.path) == ['delete_in_merge']
+
+    @pytest.mark.parametrize('placement', ['target_root', 'target_db_conn', 'tap_db_conn'])
+    def test_delete_in_merge_rejects_misplaced_settings(self, tmp_path, placement):
+        tap = self._table_format_tap()
+        target = self._table_format_target()
+        settings = {
+            'target_root': target,
+            'target_db_conn': target['db_conn'],
+            'tap_db_conn': tap['db_conn'],
+        }
+        settings[placement]['delete_in_merge'] = True
+
+        with pytest.raises(InvalidConfigException, match='delete_in_merge'):
+            self._load_yaml_project(tmp_path, target, tap)
+
+    @pytest.mark.parametrize(
+        'target_type, db_conn',
+        [
+            ('target-postgres', {'host': 'localhost', 'port': 5432, 'user': 'user', 'password': 'pw', 'dbname': 'db'}),
+            ('target-s3-csv', {'s3_bucket': 'bucket'}),
+        ],
+    )
+    @pytest.mark.parametrize('enabled', [True, False])
+    def test_delete_in_merge_rejects_non_snowflake_targets(self, tmp_path, target_type, db_conn, enabled):
+        target = {'id': 'test_target', 'name': 'Test target', 'type': target_type, 'db_conn': db_conn}
+        tap = self._table_format_tap(delete_in_merge=enabled)
+
+        with pytest.raises(InvalidConfigException, match='delete_in_merge.*is not target-snowflake'):
+            self._load_yaml_project(tmp_path, target, tap)
+
+        assert 'delete_in_merge' not in Config(str(tmp_path)).generate_inheritable_config(tap, target_type)
 
     @staticmethod
     def _table_format_tap(**settings):

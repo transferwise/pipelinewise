@@ -41,6 +41,7 @@ class TestTargetSnowflake(unittest.TestCase):
                     patch('target_snowflake.emit_state') as emit_state_mock:
                 db_sync = db_sync_mock.return_value
                 db_sync.record_primary_key_string.return_value = '1'
+                db_sync.uses_delete_in_merge.return_value = False
                 operations = Mock()
                 operations.attach_mock(flush_records_mock, 'load')
                 operations.attach_mock(db_sync.delete_rows, 'delete')
@@ -188,6 +189,7 @@ class TestTargetSnowflake(unittest.TestCase):
     @patch('target_snowflake.flush_records')
     def test_hard_delete_runs_only_after_patch_batch_loads(self, flush_records_mock):
         db_sync = Mock()
+        db_sync.uses_delete_in_merge.return_value = False
         operations = Mock()
         operations.attach_mock(flush_records_mock, 'load')
         operations.attach_mock(db_sync.delete_rows, 'delete')
@@ -214,6 +216,7 @@ class TestTargetSnowflake(unittest.TestCase):
     @patch('target_snowflake.flush_records')
     def test_delete_failure_does_not_reset_batch_or_advance_state(self, flush_records_mock):
         db_sync = Mock()
+        db_sync.uses_delete_in_merge.return_value = False
         db_sync.delete_rows.side_effect = RuntimeError('delete failed')
         row_count = {'public-table': 1}
         records = {'public-table': {'1': {'id': 1, '_sdc_deleted_at': '2026-09-17T12:00:00Z'}}}
@@ -314,6 +317,7 @@ class TestTargetSnowflake(unittest.TestCase):
         instance.create_schema_if_not_exists.return_value = None
         instance.sync_table.return_value = None
         instance.put_to_stage.return_value = 'some-s3-folder/some-name_date_batch_hash.csg.gz'
+        instance.uses_delete_in_merge.return_value = False
 
         target_snowflake.persist_lines(self.config, lines)
 
@@ -343,6 +347,7 @@ class TestTargetSnowflake(unittest.TestCase):
         instance.create_schema_if_not_exists.return_value = None
         instance.sync_table.return_value = None
         instance.put_to_stage.return_value = 'some-s3-folder/some-name_date_batch_hash.csg.gz'
+        instance.uses_delete_in_merge.return_value = False
 
         target_snowflake.persist_lines(self.config, lines)
 

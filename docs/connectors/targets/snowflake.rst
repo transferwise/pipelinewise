@@ -210,6 +210,60 @@ Managed Iceberg selection is tap-level. Target YAML rejects the removed
 :ref:`snowflake_iceberg`.
 
 
+.. _snowflake_delete_in_merge:
+
+Delete handling
+---------------
+
+By default, each nonempty Singer stream load runs a separate delete for all
+target rows with a non-null ``_SDC_DELETED_AT`` marker. This also clears any
+older markers in that table. A stream with only SCHEMA and STATE messages does
+not trigger cleanup.
+
+With ``delete_in_merge: true``, a keyed Singer load uses one ``MERGE`` per staged
+file. A source-delete record removes the matching target row, if present.
+Live records still update or insert rows, including changes to application
+soft-delete columns. Sparse PATCH updates preserve omitted values and can use
+more than one file per flush. This works on native and managed Iceberg v3
+tables. Keyless streams still use ``COPY`` and the separate delete. FastSync
+is unchanged.
+
+.. important::
+
+   The optimized path does not sweep historical markers for keys outside
+   the staged file. Reconcile every affected keyed table before enabling it,
+   including tables in idle streams.
+
+1. Pause scheduled runs and coordinate all writers to the affected tables.
+   Finish interrupted loads and replay any pending records with the default
+   delete behavior. Do not remove old markers before replay: a later sparse
+   PATCH can make a row live again while keeping its omitted values.
+2. With writers stopped, check every existing keyed table for remaining markers:
+
+   .. code-block:: sql
+
+      SELECT 1 FROM <database>.<schema>.<table>
+      WHERE "_SDC_DELETED_AT" IS NOT NULL
+      LIMIT 1;
+
+   If any remain, reconcile them against the source and remove only rows
+   confirmed deleted, or rebuild the affected table with FullSync where
+   supported. Leave the option off if you cannot verify that no markers remain.
+3. Set ``delete_in_merge: true`` at the root of the tap YAML. Do not put it in
+   ``db_conn`` or in the shared target YAML. Reimport the tap before resuming:
+
+   .. code-block:: bash
+
+      pipelinewise import_config --dir <project> --taps <tap-id>
+
+   Existing configs retain the default without reimporting.
+
+To roll back, set the option to ``false`` or remove it and reimport the tap
+config. The next nonempty load resumes whole-table marker cleanup. Reconcile
+again before enabling the option after a rollback or table restoration. Also
+reconcile any previously keyless table before its first optimized keyed load.
+
+
 String columns
 --------------
 

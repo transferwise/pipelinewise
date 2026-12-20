@@ -233,6 +233,8 @@ jobs:
               tests/end_to_end/target_snowflake/test_native_to_iceberg_converter.py::test_conversion_truncates_temporal_values_and_preserves_native_backup
             connector_test_paths: >-
               tests/integration/test_decimals.py::test_legacy_text_binary_key_matches_uppercase_fastsync_hex
+              tests/integration/test_runtime_contracts.py::test_keyed_merge_applies_tombstones_and_preserves_patch_replay
+              tests/integration/test_runtime_contracts.py::test_legacy_marker_cleanup_waits_for_nonempty_stream
           - shard: postgres-maintenance
             check_name: e2e_tests_17
             test_paths: >-

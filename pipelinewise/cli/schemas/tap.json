@@ -34,6 +34,9 @@
           },
           {
             "required": ["target_table_format"]
+          },
+          {
+            "required": ["delete_in_merge"]
           }
         ]
       },
@@ -605,6 +608,9 @@
     "version_legacy_float_columns": {
       "type": "boolean",
       "default": false
+    },
+    "delete_in_merge": {
+      "type": "boolean"
     },
     "split_large_files": {
       "type": "boolean"

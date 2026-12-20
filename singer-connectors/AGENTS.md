@@ -126,6 +126,9 @@ invariants. Connector-specific rules follow:
   lockstep. Preserve SQL NULL, empty strings, controls, Unicode, punctuation,
   and literal escapes; require the documented comma/LF, escape, enclosure,
   whitespace, empty-field, multiline, UTF-8, header, and empty `NULL_IF` options.
+- Use the effective Singer key for opt-in `delete_in_merge`. Keep the default
+  and keyless marker sweep. Preserve PATCH grouping and the state-acknowledgement
+  boundary. See the [delete-in-MERGE design](target-snowflake/DELETE_IN_MERGE.md).
 - Conversion stays in the PipelineWise command; do not restore a connector
   executable or duplicate its type, metadata, or recovery policy. Core
   conversion preflight predicts level-0 TEXT/VARIANT columns, their names, and

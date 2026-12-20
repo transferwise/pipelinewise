@@ -371,13 +371,14 @@ def test_mysql_extended_composite_key_upgrade_preserves_historical_updates_and_d
         {'ID': 1, 'AMOUNT': Decimal('3.00'), 'CALENDAR_YEAR': 2026, 'TAGS': 'a,b', 'PAYLOAD': '00FF'},
         {'ID': 2, 'AMOUNT': Decimal('2.00'), 'CALENDAR_YEAR': None, 'TAGS': None, 'PAYLOAD': None},
     ]
-    load(config, amount_schema, [
+    # The new key fields in the tombstone differ from ID 2's historical NULL values.
+    load({**config, 'delete_in_merge': True}, amount_schema, [
         {'id': 1, 'amount': '4.00', 'calendar_year': 2025, 'tags': 'b', 'payload': 'abcd'},
         {'id': 2, 'calendar_year': 2026, 'tags': 'a', 'payload': 'ff00',
          '_sdc_deleted_at': '2026-10-05T00:00:00Z'},
     ], extra_properties=properties, key_properties=keys)
-    assert database.query(f'SELECT ID, AMOUNT, CALENDAR_YEAR FROM {table}') == [
-        {'ID': 1, 'AMOUNT': Decimal('4.00'), 'CALENDAR_YEAR': 2025},
+    assert database.query(f'SELECT ID, AMOUNT, CALENDAR_YEAR, TAGS, HEX_ENCODE(PAYLOAD) AS PAYLOAD FROM {table}') == [
+        {'ID': 1, 'AMOUNT': Decimal('4.00'), 'CALENDAR_YEAR': 2025, 'TAGS': 'b', 'PAYLOAD': 'ABCD'},
     ]
     assert current_primary_keys(config, database) == {'ID'}
 

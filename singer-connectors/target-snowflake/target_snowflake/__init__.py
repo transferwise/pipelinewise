@@ -425,7 +425,8 @@ def load_stream_batch(stream, records, row_count, db_sync, no_compression=False,
     if row_count[stream] > 0:
         flush_records(stream, records, db_sync, temp_dir, no_compression, archive_load_files)
 
-        db_sync.delete_rows(stream)
+        if not db_sync.uses_delete_in_merge():
+            db_sync.delete_rows(stream)
 
         # reset row count for the current stream
         row_count[stream] = 0

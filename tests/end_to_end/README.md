@@ -138,7 +138,9 @@ run_e2e \
   tests/end_to_end/target_snowflake/test_native_to_iceberg_converter.py::test_conversion_truncates_temporal_values_and_preserves_native_backup
 
 run_sf_decimal \
-  tests/integration/test_decimals.py::test_legacy_text_binary_key_matches_uppercase_fastsync_hex
+  tests/integration/test_decimals.py::test_legacy_text_binary_key_matches_uppercase_fastsync_hex \
+  tests/integration/test_runtime_contracts.py::test_keyed_merge_applies_tombstones_and_preserves_patch_replay \
+  tests/integration/test_runtime_contracts.py::test_legacy_marker_cleanup_waits_for_nonempty_stream
 
 run_e2e \
   tests/end_to_end/target_snowflake/tap_postgres/test_resync_pg_to_sf_table_size_check.py \

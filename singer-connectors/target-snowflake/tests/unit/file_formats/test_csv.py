@@ -313,3 +313,22 @@ class TestCsv(unittest.TestCase):
 
         self.assertNotIn('WHEN MATCHED THEN UPDATE', merge_sql)
         self.assertIn('INSERT (COL_1, COL_2) VALUES (s.COL_1, s.COL_2)', merge_sql)
+
+    def test_create_merge_sql_with_delete_and_no_update_columns(self):
+        merge_sql = csv.create_merge_sql(
+            'items', 'stage', 'rows.csv', 'format',
+            [{'name': '"ID"', 'trans': ''}, {'name': '"_SDC_DELETED_AT"', 'trans': ''}],
+            's."ID" = t."ID"',
+            update_columns=[],
+            delete_in_merge=True,
+        )
+
+        self.assertEqual(
+            merge_sql,
+            'MERGE INTO items t USING (SELECT ($1) "ID", ($2) "_SDC_DELETED_AT" '
+            "FROM '@stage/rows.csv' (FILE_FORMAT => 'format')) s "
+            'ON s."ID" = t."ID" '
+            'WHEN MATCHED AND s."_SDC_DELETED_AT" IS NOT NULL THEN DELETE '
+            'WHEN NOT MATCHED AND s."_SDC_DELETED_AT" IS NULL THEN '
+            'INSERT ("ID", "_SDC_DELETED_AT") VALUES (s."ID", s."_SDC_DELETED_AT")',
+        )

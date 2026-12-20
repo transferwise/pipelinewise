@@ -94,6 +94,8 @@ def validate_config(config):
 
     if not isinstance(config.get('version_legacy_float_columns', False), bool):
         errors.append('version_legacy_float_columns must be true or false')
+    if not isinstance(config.get('delete_in_merge', False), bool):
+        errors.append('delete_in_merge must be true or false')
 
     return errors
 
@@ -403,6 +405,10 @@ class DbSync:
         """Use the established target identity until FullSync replaces the table."""
         return getattr(self, '_effective_key_properties', self.stream_schema_message['key_properties'])
 
+    def uses_delete_in_merge(self) -> bool:
+        """Return whether the synced stream can apply deletes in its keyed MERGE."""
+        return self.connection_config.get('delete_in_merge') is True and bool(self.effective_key_properties())
+
     def _retain_existing_primary_keys(self):
         """Avoid widening legacy MySQL keys over unpopulated historical columns."""
         self.__dict__.pop('_effective_key_properties', None)
@@ -615,7 +621,6 @@ class DbSync:
 
     @sanitize_snowflake_errors
     def _load_file_merge(self, s3_key, stream, columns_with_trans, update_columns=None) -> Tuple[int, int]:
-        # MERGE does insert and update
         inserts = 0
         updates = 0
         with self.open_connection() as connection:
@@ -628,6 +633,7 @@ class DbSync:
                     columns=columns_with_trans,
                     pk_merge_condition=self.primary_key_merge_condition(),
                     update_columns=update_columns,
+                    delete_in_merge=self.uses_delete_in_merge(),
                 )
                 self.logger.debug('Running query: %s', merge_sql)
                 cur.execute(merge_sql)
