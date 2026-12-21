@@ -422,11 +422,11 @@ class Config:
         return selection
 
     @classmethod
-    def validate_unique_tap_stream_ids(cls, tap: Dict) -> None:
+    def validate_unique_tap_stream_ids(cls, tap: dict) -> None:
         """Reject distinct selected tables whose generated tap_stream_id collides."""
         dbname = tap.get('db_conn', {}).get('dbname')
-        seen_exact: Dict[str, tuple[str, str]] = {}
-        seen_folded: Dict[str, tuple[str, str, str]] = {}
+        seen_exact: dict[str, tuple[str | None, str | None]] = {}
+        seen_folded: dict[str, tuple[str | None, str | None, str]] = {}
         for schema in tap.get('schemas', []):
             schema_name = schema.get('source_schema')
             for table in schema.get('tables', []):

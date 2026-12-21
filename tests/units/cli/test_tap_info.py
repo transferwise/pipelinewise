@@ -386,3 +386,44 @@ class TapInfoTestCase(TestCase):
                 'replication_method': 'LOG_BASED', 'size_bytes': 2048, 'indexes': [], 'primary_key': None,
             }},
         })
+
+    def test_tap_info_rejects_ambiguous_case_insensitive_selection(self):
+        """When DB.ORDERS matches both db.orders and db.Orders, tap_info exits with an error."""
+        instance = cli.PipelineWise.__new__(cli.PipelineWise)
+        instance.args = SimpleNamespace(tap='tap_one', target='target_one')
+        instance.config_dir = '/unused'
+        instance.logger = mock.Mock()
+        catalog = {'streams': [
+            {
+                'tap_stream_id': 'db-orders',
+                'table_name': 'orders',
+                'metadata': [{'breadcrumb': [], 'metadata': {'database-name': 'db', 'selected': False}}],
+            },
+            {
+                'tap_stream_id': 'db-Orders',
+                'table_name': 'Orders',
+                'metadata': [{'breadcrumb': [], 'metadata': {'database-name': 'db', 'selected': False}}],
+            },
+        ]}
+        selection = {'selection': [{
+            'tap_stream_id': 'DB-ORDERS',
+            'source_schema': 'DB',
+            'table_name': 'ORDERS',
+            'replication_method': 'LOG_BASED',
+        }]}
+        with (
+            mock.patch.object(instance, 'get_targets', return_value=[{
+                'id': 'target_one', 'taps': [{'id': 'tap_one', 'type': 'tap-mysql'}],
+            }]),
+            mock.patch('builtins.open', side_effect=[
+                StringIO(json.dumps({'host': 'localhost'})),
+                StringIO(json.dumps(selection)),
+                StringIO(json.dumps(catalog)),
+            ]),
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                instance.tap_info()
+
+        self.assertEqual(ctx.exception.code, 1)
+        instance.logger.error.assert_called_once()
+        self.assertIn('Ambiguous selection "DB.ORDERS"', str(instance.logger.error.call_args[0][1]))

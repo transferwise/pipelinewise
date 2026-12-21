@@ -108,14 +108,14 @@ def _is_retryable_mysql_disconnect(
         return False
 
 
-def _stream_table_metadata(stream: Dict) -> Dict:
+def _stream_table_metadata(stream: dict) -> dict:
     for meta in stream.get('metadata', []):
         if isinstance(meta, dict) and meta.get('breadcrumb') == []:
             return meta.get('metadata') or {}
     return {}
 
 
-def _stream_physical_pair(stream: Dict) -> Optional[Tuple[str, str]]:
+def _stream_physical_pair(stream: dict) -> tuple[str, str] | None:
     table_meta = _stream_table_metadata(stream)
     schema_name = table_meta.get('schema-name') or table_meta.get('database-name')
     table_name = stream.get('table_name')
@@ -124,7 +124,7 @@ def _stream_physical_pair(stream: Dict) -> Optional[Tuple[str, str]]:
     return None
 
 
-def _selection_physical_pair(sel: Dict) -> Optional[Tuple[str, str]]:
+def _selection_physical_pair(sel: dict) -> tuple[str, str] | None:
     schema_name = sel.get('source_schema')
     table_name = sel.get('table_name')
     if isinstance(schema_name, str) and schema_name and isinstance(table_name, str) and table_name:
@@ -132,10 +132,31 @@ def _selection_physical_pair(sel: Dict) -> Optional[Tuple[str, str]]:
     return None
 
 
+def _check_ambiguous_case_insensitive_selection(
+    selection: list[dict],
+    discovered_exact_pairs: set[tuple[str, str]],
+) -> None:
+    """Reject a physical selection entry that matches multiple case-variant discovered tables."""
+    folded_to_exact: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    for pair in discovered_exact_pairs:
+        folded_to_exact.setdefault((pair[0].casefold(), pair[1].casefold()), set()).add(pair)
+    for sel in selection:
+        sel_pair = _selection_physical_pair(sel)
+        if sel_pair is None or sel_pair in discovered_exact_pairs:
+            continue
+        matches = folded_to_exact.get((sel_pair[0].casefold(), sel_pair[1].casefold()), set())
+        if len(matches) > 1:
+            labels = ', '.join(f'{schema}.{table}' for schema, table in sorted(matches))
+            raise ValueError(
+                f'Ambiguous selection "{sel_pair[0]}.{sel_pair[1]}" matches multiple discovered '
+                f'tables: {labels}. Specify the exact schema and table casing in YAML.'
+            )
+
+
 def _selection_matches_stream(
-    sel: Dict,
-    stream: Dict,
-    discovered_exact_pairs: Optional[set[Tuple[str, str]]] = None,
+    sel: dict,
+    stream: dict,
+    discovered_exact_pairs: set[tuple[str, str]] | None = None,
 ) -> bool:
     tap_stream_id = stream.get('tap_stream_id')
     sel_stream_id = sel.get('tap_stream_id')
@@ -155,11 +176,11 @@ def _selection_matches_stream(
     return True
 
 
-def _find_selected_stream_id_collisions(streams: List[Dict]) -> List[str]:
+def _find_selected_stream_id_collisions(streams: list[dict]) -> list[str]:
     """Return error messages when multiple selected streams share a colliding tap_stream_id."""
-    errors: List[str] = []
-    seen_exact: Dict[str, Optional[Tuple[str, str]]] = {}
-    seen_folded: Dict[str, Tuple[str, Optional[Tuple[str, str]]]] = {}
+    errors: list[str] = []
+    seen_exact: dict[str, tuple[str, str] | None] = {}
+    seen_folded: dict[str, tuple[str, tuple[str, str] | None]] = {}
 
     for stream in streams:
         if not isinstance(stream, dict):
@@ -926,6 +947,7 @@ class PipelineWise:
                 pair for stream in streams
                 if (pair := _stream_physical_pair(stream)) is not None
             }
+            _check_ambiguous_case_insensitive_selection(selection, discovered_exact_pairs)
             for stream_idx, stream in enumerate(streams):
                 tap_stream_id = stream.get('tap_stream_id')
                 tap_stream_sel = None
@@ -1733,12 +1755,31 @@ class PipelineWise:
         selected_tables = self._get_sync_tables_setting_from_selection_file(None, self.LOG_BASED)
         return bool(selected_tables['full_sync'] or selected_tables['partial_sync'])
 
+    def _resolve_fastsync_stream_ids_to_tables(self, fastsync_stream_ids: list[str]) -> str:
+        """Map tap_stream_id values to physical schema.table names using selection.json when available."""
+        selection_data = utils.load_json(self.tap['files']['selection']) or {}
+        selection = selection_data.get('selection') or []
+        by_stream_id: dict[str, list[str]] = {}
+        for entry in selection:
+            stream_id = entry.get('tap_stream_id')
+            pair = _selection_physical_pair(entry)
+            if isinstance(stream_id, str) and pair is not None:
+                by_stream_id.setdefault(stream_id, []).append(f'{pair[0]}.{pair[1]}')
+        resolved: list[str] = []
+        for stream_id in fastsync_stream_ids:
+            physical = by_stream_id.get(stream_id)
+            if physical and len(physical) == 1:
+                resolved.append(physical[0])
+            else:
+                resolved.append(stream_id.replace('-', '.'))
+        return ','.join(resolved)
+
     def do_sync_tables(self, fastsync_stream_ids=None, reset_source_slot: bool = False):
         """
         syncing tables by using fast sync
         """
         if fastsync_stream_ids:
-            tables_to_sync = ','.join(fastsync_stream_ids).replace('-', '.')
+            tables_to_sync = self._resolve_fastsync_stream_ids_to_tables(fastsync_stream_ids)
         else:
             tables_to_sync = self.args.tables
 
@@ -3059,6 +3100,13 @@ class PipelineWise:
             pair for stream in catalog_streams
             if (pair := _stream_physical_pair(stream)) is not None
         }
+        try:
+            _check_ambiguous_case_insensitive_selection(
+                selection['selection'], discovered_exact_pairs,
+            )
+        except ValueError as exc:
+            self.logger.error('%s', exc)
+            raise SystemExit(1) from exc
         matched_streams = []
         missing_streams = []
         for item in selection['selection']:

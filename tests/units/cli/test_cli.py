@@ -2441,3 +2441,37 @@ tap_three  tap-mysql     target_two   target-s3-csv     True       not-configure
             'full_sync': ['sales-prod.orders'],
             'partial_sync': {},
         }
+        # Automatic FastSync dispatch from run_tap() passes tap_stream_id list ['sales-prod-orders'];
+        # _resolve_fastsync_stream_ids_to_tables must preserve 'sales-prod.orders' instead of 'sales.prod.orders'.
+        resolved_tables = self.pipelinewise._resolve_fastsync_stream_ids_to_tables(['sales-prod-orders'])
+        assert resolved_tables == 'sales-prod.orders'
+        assert self.pipelinewise._get_sync_tables_setting_from_selection_file(resolved_tables) == {
+            'full_sync': ['sales-prod.orders'],
+            'partial_sync': {},
+        }
+
+    def test_make_default_selection_rejects_ambiguous_case_insensitive_physical_match(self, tmp_path):
+        catalog = {'streams': [
+            {
+                'tap_stream_id': 'db-orders',
+                'table_name': 'orders',
+                'metadata': [{'breadcrumb': [], 'metadata': {'database-name': 'db', 'selected': False}}],
+            },
+            {
+                'tap_stream_id': 'db-Orders',
+                'table_name': 'Orders',
+                'metadata': [{'breadcrumb': [], 'metadata': {'database-name': 'db', 'selected': False}}],
+            },
+        ]}
+        selection_path = tmp_path / 'selection.json'
+        selection_path.write_text(json.dumps({
+            'selection': [{
+                'tap_stream_id': 'DB-ORDERS',
+                'source_schema': 'DB',
+                'table_name': 'ORDERS',
+                'replication_method': 'LOG_BASED',
+            }]
+        }), encoding='utf-8')
+
+        with pytest.raises(ValueError, match='Ambiguous selection "DB.ORDERS"'):
+            self.pipelinewise.make_default_selection(catalog, str(selection_path))

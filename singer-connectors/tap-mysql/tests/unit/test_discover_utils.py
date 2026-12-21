@@ -257,3 +257,12 @@ def test_resolve_catalog_does_not_fall_back_to_colliding_sibling_when_selected_t
     resolved = discover_utils.resolve_catalog(Catalog([sibling]), [selected])
 
     assert resolved.streams == []
+
+
+def test_resolve_catalog_rejects_two_selected_tables_sharing_tap_stream_id():
+    """Non-binlog sync paths (INCREMENTAL/FULL_TABLE) must also fail fast on colliding selected stream IDs."""
+    first = _catalog_entry('sales', 'prod-orders', 'sku')
+    second = _catalog_entry('sales-prod', 'orders', 'order_total')
+
+    with pytest.raises(ValueError, match='Ambiguous tap_stream_id "sales-prod-orders"'):
+        discover_utils.resolve_catalog(Catalog([first, second]), [first, second])

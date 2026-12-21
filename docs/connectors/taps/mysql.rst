@@ -211,27 +211,35 @@ Operational notes
   ``information_schema.columns`` lookups for unselected ``(schema, table)``
   pairs. Table-map identity updates and standalone statement boundaries remain
   intact. For selected tables, it caches column metadata per
-  ``(schema, table)`` and active ``table_id`` across binlog rotations for the
-  run. Every binlog file transition clears ``table_id`` mappings, and a
-  ``table_id`` reused by a different physical table drops its prior mapping
-  before decoding. Stream reconnects reset ``table_id`` mappings, cached
-  metadata, and the metadata control connection. Table DDL evicts cached
-  metadata and ``table_id`` mappings only for the physical tables affected by
-  that statement (or the dropped schema on ``DROP DATABASE``/``DROP SCHEMA``),
-  leaving unaffected tables in the same schema intact. Any new ``table_id``
-  also forces a fresh metadata lookup. Leaving the setting unset or ``false``
+  ``(schema, table)`` and active ``table_id`` across normal binlog rotations
+  for the run. If catalog entries lack physical ``(schema, table)`` metadata,
+  the reader falls back to uncached lookups. Every binlog file transition
+  clears ``table_id`` mappings, and a ``table_id`` reused by a different
+  physical table drops its prior mapping before decoding. Server restarts
+  (``STOP_EVENT`` or zero-timestamp restart rotations) and stream reconnects
+  clear both ``table_id`` mappings and cached metadata, and reconnects reset
+  the metadata control connection. Table DDL evicts cached metadata and
+  ``table_id`` mappings only for the physical tables affected by that
+  statement (or the dropped schema on ``DROP DATABASE``/``DROP SCHEMA``),
+  respecting the server's ``lower_case_table_names`` setting and leaving
+  unaffected tables in the same schema intact. Any new ``table_id`` also
+  forces a fresh metadata lookup. Leaving the setting unset or ``false``
   keeps the existing per-rotation lookup behaviour. No server setting change is
   needed.
 - PipelineWise carries physical ``(source_schema, table_name)`` through
-  ``selection.json``, catalog selection, and ``tap-mysql`` catalog resolution
-  so an unselected table sharing a ``tap_stream_id`` (such as
-  ``sales.prod-orders`` alongside ``sales-prod.orders``) does not affect
-  replication. Selecting two distinct tables with the same ``tap_stream_id`` in
-  one tap is rejected during ``validate``, ``import_config``, ``discover_tap``,
-  and binlog startup. Run ``import_config`` to refresh an older
-  ``selection.json`` when only one table is configured in YAML. When both
-  tables are configured, remove or rename one table, or split them into
-  separate taps.
+  ``selection.json``, catalog selection, FastSync dispatch, and ``tap-mysql``
+  catalog resolution so an unselected table sharing a ``tap_stream_id`` (such
+  as ``sales.prod-orders`` alongside ``sales-prod.orders``) does not affect
+  selection or binlog startup. Selecting two distinct tables with the same
+  ``tap_stream_id`` in one tap is rejected during ``validate``,
+  ``import_config``, ``discover_tap``, ``resolve_catalog()``, and binlog
+  startup. Run ``import_config`` to refresh an older ``selection.json`` when
+  only one table is configured in YAML. When both tables are configured,
+  remove or rename one table, or split them into separate taps. Note that
+  PostgreSQL and Snowflake Singer targets still split hyphenated stream names
+  on ``-`` when mapping schemas, so hyphenated source schemas such as
+  ``sales-prod.orders`` still need compatible target schema mapping or a
+  renamed schema for end-to-end target loading.
 - PipelineWise retries a lost file/position connection twice from
   target-acknowledged state, waiting 30 seconds before the second attempt and
   60 seconds before the third. Recoverable disconnects log warnings; a

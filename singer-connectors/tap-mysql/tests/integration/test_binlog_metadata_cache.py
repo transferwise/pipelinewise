@@ -78,10 +78,12 @@ def _spy_information_schema_lookups(
         wrapped = original_factory(config)
 
         def spying_wrapper(*args, **kwargs):
-            if stream_read_timeout is not None and kwargs.get('db') != 'information_schema':
-                kwargs = {**kwargs, 'read_timeout': stream_read_timeout}
             conn = wrapped(*args, **kwargs)
             if kwargs.get('db') != 'information_schema':
+                if stream_read_timeout is not None:
+                    sock = getattr(conn, '_sock', None)
+                    if sock is not None:
+                        sock.settimeout(stream_read_timeout)
                 return conn
             original_cursor = conn.cursor
 

@@ -10,6 +10,7 @@ from pymysqlreplication.constants import (
     MARIADB_GTID_EVENT,
     QUERY_EVENT,
     ROTATE_EVENT,
+    STOP_EVENT,
     TABLE_MAP_EVENT,
     WRITE_ROWS_EVENT_V2,
     XID_EVENT,
@@ -1213,3 +1214,144 @@ def test_unselected_colliding_sibling_table_does_not_block_binlog_sync(cache_met
         assert calls == [('sales-prod', 'orders')]
     else:
         assert calls == [('sales-prod', 'orders'), ('sales', 'prod-orders')]
+
+
+@pytest.mark.parametrize('restart_marker', ['zero_ts_rotate', 'stop_event'])
+def test_server_restart_clears_metadata_cache_even_when_table_id_is_reused(restart_marker: str):
+    """Unclean (zero-ts rotate) or clean (STOP_EVENT) restarts refresh cached columns even for the same table_id."""
+    calls: list[tuple[str, str]] = []
+    metadata_by_table = {('db', 'orders'): [_column('id', 1)]}
+    restart_packets = (
+        [_rotate_packet('mysql-bin.000003', 4, log_pos=220, timestamp=0)]
+        if restart_marker == 'zero_ts_rotate'
+        else [
+            _packet(STOP_EVENT, b'', log_pos=210),
+            _rotate_packet('mysql-bin.000003', 4, log_pos=220, timestamp=0),
+        ]
+    )
+    packets = [
+        _rotate_packet('mysql-bin.000001', 4, log_pos=4, timestamp=0),
+        _table_map_packet(10, 'db', 'orders', 1, log_pos=100),
+        # Normal timestamped rotation followed by a same-file synthetic zero-ts rotate must keep the cache.
+        _rotate_packet('mysql-bin.000002', 4, log_pos=140),
+        _rotate_packet('mysql-bin.000002', 4, log_pos=4, timestamp=0),
+        _table_map_packet(10, 'db', 'orders', 1, log_pos=180),
+        *restart_packets,
+        # Restarted server reuses table_id=10 for db.orders after an unlogged schema change.
+        _table_map_packet(10, 'db', 'orders', 2, log_pos=260),
+        _write_rows_packet(10, [7, 99], log_pos=280),
+        _eof_packet(),
+    ]
+    reader = _make_reader(
+        packets, metadata_by_table, calls, selected_tables=frozenset({('db', 'orders')}), use_gtid=True,
+    )
+
+    first = reader.fetchone()
+    second = reader.fetchone()
+    assert [col.name for col in first.columns] == ['id']
+    assert [col.name for col in second.columns] == ['id']
+    assert calls == [('db', 'orders')]
+
+    metadata_by_table[('db', 'orders')] = [_column('id', 1), _column('extra', 2)]
+    post_restart = list(reader)
+    rows_events = [event for event in post_restart if hasattr(event, 'rows')]
+    assert rows_events[0].rows == [{'values': {'id': 7, 'extra': 99}}]
+    assert calls == [('db', 'orders'), ('db', 'orders')]
+
+
+def test_incomplete_selection_disables_caching_to_keep_memory_bounded():
+    """When _selected_binlog_table_pairs returns None, lookups bypass caching as well as placeholders."""
+    calls: list[tuple[str, str]] = []
+    metadata_by_table = {('db', 'legacy'): [_column('id', 1)], ('db', 'other'): [_column('id', 1)]}
+    packets = [
+        _table_map_packet(10, 'db', 'legacy', 1, log_pos=100),
+        _table_map_packet(11, 'db', 'other', 1, log_pos=120),
+        _rotate_packet('mysql-bin.000002', 4, log_pos=140),
+        _table_map_packet(10, 'db', 'legacy', 1, log_pos=180),
+        _table_map_packet(11, 'db', 'other', 1, log_pos=200),
+        _eof_packet(),
+    ]
+    reader = _make_reader(packets, metadata_by_table, calls, selected_tables=None)
+    list(reader)
+
+    assert reader._table_metadata_cache == {}
+    assert calls == [('db', 'legacy'), ('db', 'other'), ('db', 'legacy'), ('db', 'other')]
+
+
+def test_ddl_targeting_respects_case_sensitivity_alter_db_resolution_mariadb_rename_quotes_and_routines():
+    """Verify DDL target parsing avoids over-eviction and handles MariaDB syntax and routine bodies."""
+    # Case-sensitive source (lower_case_table_names=0): ALTER TABLE db.Orders must not evict db.orders.
+    cs_targets = binlog._ddl_affected_targets('db', ['ALTER TABLE db.Orders ADD COLUMN x INT'], case_sensitive=True)
+    assert cs_targets.matches('db', 'Orders') is True
+    assert cs_targets.matches('db', 'orders') is False
+
+    # Case-insensitive source (lower_case_table_names=1): ALTER TABLE db.Orders evicts db.orders.
+    ci_targets = binlog._ddl_affected_targets('db', ['ALTER TABLE db.Orders ADD COLUMN x INT'], case_sensitive=False)
+    assert ci_targets.matches('db', 'orders') is True
+
+    # ALTER TABLE other_db.staging RENAME TO orders with default DB db1 affects db1.orders, not other_db.orders.
+    rename_targets = binlog._ddl_affected_targets('db1', ['ALTER TABLE other_db.staging RENAME TO orders'])
+    assert rename_targets.matches('other_db', 'staging') is True
+    assert rename_targets.matches('db1', 'orders') is True
+    assert rename_targets.matches('other_db', 'orders') is False
+
+    # EXCHANGE PARTITION resolves unqualified WITH TABLE against the partitioned table's database.
+    exch_targets = binlog._ddl_affected_targets(
+        'db1', ['ALTER TABLE other_db.t1 EXCHANGE PARTITION p0 WITH TABLE orders'],
+    )
+    assert exch_targets.matches('other_db', 'orders') is True
+    assert exch_targets.matches('db1', 'orders') is False
+
+    # MariaDB plural RENAME TABLES, DROP TABLES, and NOWAIT / WAIT n lock modifiers evict only targeted tables.
+    mariadb_queries = [
+        'RENAME TABLES db.a NOWAIT TO db.b, db.c WAIT 5 TO db.d',
+        'DROP TABLES IF EXISTS db.orders, db.staging',
+    ]
+    for query in mariadb_queries:
+        assert binlog._TABLE_DDL_RE.match(query)
+    mariadb_targets = binlog._ddl_affected_targets('db', mariadb_queries)
+    for tbl in ('a', 'b', 'c', 'd', 'orders', 'staging'):
+        assert mariadb_targets.matches('db', tbl) is True
+    assert mariadb_targets.matches('db', 'unaffected') is False
+
+    # Backslash-escaped double-quoted string literal must not leak RENAME TO orders into target parsing.
+    escaped_query = binlog._normalize_sql_query(r'ALTER TABLE audit COMMENT "note \" RENAME TO orders"')
+    escaped_targets = binlog._ddl_affected_targets('db', [escaped_query])
+    assert escaped_targets.matches('db', 'audit') is True
+    assert escaped_targets.matches('db', 'orders') is False
+
+    # Stored routine definitions containing DDL in their BEGIN...END body must not evict cached tables.
+    reader = _make_reader([_eof_packet()], {('db', 'orders'): [_column('id', 1)]}, [], frozenset({('db', 'orders')}))
+    reader._table_metadata_cache[('db', 'orders')] = (10, [_column('id', 1)])
+    routine_event = type('FakeQuery', (), {'schema': b'db', 'query': (
+        'CREATE DEFINER=`root`@`%` PROCEDURE p() BEGIN SELECT 1; ALTER TABLE orders ADD COLUMN x INT; END'
+    )})()
+    binlog._invalidate_table_metadata_for_query(
+        reader, routine_event, binlog._normalize_sql_query(routine_event.query),
+    )
+    assert ('db', 'orders') in reader._table_metadata_cache
+
+
+def test_truncate_prefers_exact_case_match_over_case_variant_sibling():
+    """Already-bookmarked TRUNCATE db.orders must not abort because db.Orders has an older bookmark."""
+    lower_entry = _stream_entry('db', 'orders')
+    upper_entry = _stream_entry('db', 'Orders')
+    streams = binlog.generate_streams_map([lower_entry, upper_entry])
+    bookmarks = {
+        'db-orders': {'log_file': 'mysql-bin.000002', 'log_pos': 500, 'version': 1},
+        'db-Orders': {'log_file': 'mysql-bin.000001', 'log_pos': 4, 'version': 1},
+    }
+    fake_reader = type('FakeReader', (), {'log_file': 'mysql-bin.000002', 'log_pos': 100})()
+    fake_event = type('FakeEvent', (), {'schema': b'db', 'query': 'TRUNCATE TABLE orders', 'packet': None})()
+
+    # Exact match db.orders is already bookmarked past log_pos 100 -> must not abort on db.Orders.
+    binlog._reject_unsupported_query(
+        fake_event, streams, bookmarks, fake_reader, None, 'mariadb', case_sensitive=True,
+    )
+
+    # Unbookmarked exact match db.Orders still aborts.
+    upper_event = type('FakeEvent', (), {'schema': b'db', 'query': 'TRUNCATE TABLE Orders', 'packet': None})()
+    with pytest.raises(ValueError, match='cannot replicate TRUNCATE'):
+        binlog._reject_unsupported_query(
+            upper_event, streams, bookmarks, fake_reader, None, 'mariadb', case_sensitive=True,
+        )

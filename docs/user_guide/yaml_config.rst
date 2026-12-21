@@ -153,6 +153,12 @@ Tap configuration
      - Yes
      - —
      - Connector-specific source connection. See :ref:`taps_list`.
+   * - ``db_conn.cache_binlog_table_metadata``
+     - No
+     - ``false``
+     - MariaDB and MySQL taps only. When ``true``, caches selected-table binlog
+       column definitions across rotations and skips unselected metadata
+       lookups during ``LOG_BASED`` syncs. See :ref:`tap-mysql`.
    * - ``target``
      - Yes
      - —

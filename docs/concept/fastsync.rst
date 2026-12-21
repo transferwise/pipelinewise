@@ -105,8 +105,11 @@ If FullSync fails, Singer does not advance that table past an incomplete initial
 load. Restart the same command after correcting the failure.
 
 An explicit ``fast_sync`` without ``--tables`` skips configured entries that
-are missing or unselected in ``properties.json``. See :ref:`resync` for command
-selection and PostgreSQL slot-reset behaviour.
+are missing or unselected in ``properties.json``. FastSync table selection and
+automatic ``run_tap`` dispatch match tables by physical
+``(source_schema, table_name)`` stored in ``selection.json`` when present,
+falling back to ``tap_stream_id`` for legacy selection files. See :ref:`resync`
+for command selection and PostgreSQL slot-reset behaviour.
 
 
 Snowflake Iceberg publication
