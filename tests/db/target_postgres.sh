@@ -27,8 +27,9 @@ chmod 0600 "${PGPASSFILE}"
 # Wait for TCP readiness before psql: Compose's socket-only pg_isready healthcheck
 # can pass during first-boot init before PostgreSQL accepts TCP connections.
 PG_READY=0
-for _attempt in $(seq 1 60); do
-    if pg_isready -h "${TARGET_POSTGRES_HOST}" -p "${TARGET_POSTGRES_PORT}" -U "${TARGET_POSTGRES_USER}" -d "${TARGET_POSTGRES_DB}" >/dev/null 2>&1; then
+DEADLINE=$((SECONDS + 60))
+while (( SECONDS < DEADLINE )); do
+    if pg_isready -t 2 -h "${TARGET_POSTGRES_HOST}" -p "${TARGET_POSTGRES_PORT}" -U "${TARGET_POSTGRES_USER}" -d "${TARGET_POSTGRES_DB}" >/dev/null 2>&1; then
         PG_READY=1
         break
     fi

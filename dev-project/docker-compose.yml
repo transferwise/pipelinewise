@@ -4,6 +4,7 @@ services:
     # MongoDB does not publish Debian 13 ARM64 database tools, so development
     # uses the same AMD64 packages as release images and emulates on ARM64 hosts.
     platform: linux/amd64
+    image: dev-project-pipelinewise:mongo-${PIPELINEWISE_INSTALL_MONGO_TOOLS:-1}
     build:
       context: .
       dockerfile: Dockerfile
@@ -31,6 +32,7 @@ services:
       TAP_ORACLE_MYSQL_PASSWORD: ${TAP_ORACLE_MYSQL_PASSWORD:-secret}
       TAP_ORACLE_MYSQL_DB: ${TAP_ORACLE_MYSQL_DB:-mysql8_source_db}
       PIPELINEWISE_DEV_DBS: ${PIPELINEWISE_DEV_DBS:-all}
+      PIPELINEWISE_DEV_BACKEND_DB: ${PIPELINEWISE_DEV_BACKEND_DB:-1}
       PIPELINEWISE_DEV_CONNECTORS: ${PIPELINEWISE_DEV_CONNECTORS:-all}
       PIPELINEWISE_DEV_INSTALL_FASTSYNC_YUGABYTE: ${PIPELINEWISE_DEV_INSTALL_FASTSYNC_YUGABYTE:-1}
       GODEBUG: "asyncpreempt=0,cgocheck=0"

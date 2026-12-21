@@ -310,7 +310,7 @@ fi
 if has_selected_db target-postgres; then
   echo "   - PostgreSQL server with empty database (From host: localhost:${TARGET_POSTGRES_PORT_ON_HOST} - From CLI: ${TARGET_POSTGRES_HOST}:${TARGET_POSTGRES_PORT})"
 fi
-if [ "${PIPELINEWISE_DEV_DBS:-all}" = "all" ]; then
+if [ "${PIPELINEWISE_DEV_BACKEND_DB:-1}" = "1" ]; then
   echo "   - PipelineWise backend PostgreSQL database (From host: localhost:${PIPELINEWISE_BACKEND_PORT_ON_HOST} - From CLI: ${PIPELINEWISE_BACKEND_HOST}:${PIPELINEWISE_BACKEND_PORT})"
 fi
 echo "(For database credentials check .env file)"

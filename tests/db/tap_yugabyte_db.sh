@@ -35,8 +35,9 @@ PSQL_SUPER="psql -U ${TAP_YUGABYTE_SUPERUSER} -h ${TAP_YUGABYTE_HOST} -p ${TAP_Y
 # Wait for YSQL TCP readiness before running DDL: yugabyted status can report
 # Running slightly before YSQL accepts TCP connections on a fresh start.
 YB_READY=0
-for _attempt in $(seq 1 60); do
-    if pg_isready -h "${TAP_YUGABYTE_HOST}" -p "${TAP_YUGABYTE_PORT}" -U "${TAP_YUGABYTE_SUPERUSER}" -d "${TAP_YUGABYTE_SUPERUSER}" >/dev/null 2>&1; then
+DEADLINE=$((SECONDS + 60))
+while (( SECONDS < DEADLINE )); do
+    if pg_isready -t 2 -h "${TAP_YUGABYTE_HOST}" -p "${TAP_YUGABYTE_PORT}" -U "${TAP_YUGABYTE_SUPERUSER}" -d "${TAP_YUGABYTE_SUPERUSER}" >/dev/null 2>&1; then
         YB_READY=1
         break
     fi

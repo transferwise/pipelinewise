@@ -9,7 +9,6 @@ ifndef PIPELINEWISE_HOME
 PIPELINEWISE_HOME = $(shell pwd)
 endif
 VENV_DIR = ${PIPELINEWISE_HOME}/.virtualenvs
-SINGER_PYTHON_LOCK_DIR = $(VENV_DIR)/.singer-python-install.lock
 
 start_time:=$(shell date +%s)
 
@@ -65,17 +64,11 @@ define install_connectors
 endef
 
 # Serialize editable installs of the shared singer-connectors/singer-python
-# checkout so parallel `make -j` connector builds and entrypoint batches do not
-# race on setuptools' in-place *.egg-info metadata.
+# checkout with an OS-owned flock so parallel `make -j` connector builds and
+# entrypoint batches do not race on setuptools' in-place *.egg-info metadata
+# and cannot leave stale locks behind after SIGKILL or container recreation.
 define install_singer_python
-	( \
-		mkdir -p "$(VENV_DIR)" || exit 1; \
-		while ! mkdir "$(SINGER_PYTHON_LOCK_DIR)" 2>/dev/null; do sleep 0.2; done; \
-		trap 'rmdir "$(SINGER_PYTHON_LOCK_DIR)" 2>/dev/null || true' EXIT; \
-		trap 'exit 130' INT; \
-		trap 'exit 143' TERM; \
-		$(VENV_DIR)/$(1)/bin/python3 -m pip install --use-pep517 --upgrade -e singer-connectors/singer-python; \
-	)
+	$(VENV_DIR)/$(1)/bin/python3 -c 'import fcntl, hashlib, os, subprocess, sys, tempfile; lock = os.path.join(tempfile.gettempdir(), "pw-singer-python-" + hashlib.sha256(os.path.realpath("singer-connectors/singer-python").encode()).hexdigest()[:16] + ".lock"); fd = open(lock, "a+"); fcntl.flock(fd, fcntl.LOCK_EX); raise SystemExit(subprocess.call([sys.executable, "-m", "pip", "install", "--use-pep517", "--upgrade", "-e", "singer-connectors/singer-python"]))'
 endef
 
 define make_connector

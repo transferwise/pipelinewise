@@ -734,14 +734,20 @@ def _expected_e2e_recipes_from_workflow(jobs, shards):
         for token in e2e_01_tokens[pytest_index + 1:]
         if token.startswith('tests/')
     )
+    e2e_01_decimal_steps = [
+        step
+        for step in jobs['e2e_tests_01']['steps']
+        if 'scripts/test_decimal_connectors.sh postgres' in step.get('run', '')
+    ]
+    assert len(e2e_01_decimal_steps) == 1
     recipes = [('run_e2e', e2e_01_selectors)]
     for shard in sorted(shards, key=lambda item: item['check_name']):
-        connector_paths = tuple(shard.get('connector_test_paths', '').split())
         test_paths = tuple(shard.get('test_paths', '').split())
+        connector_paths = tuple(shard.get('connector_test_paths', '').split())
+        if test_paths:
+            recipes.append(('run_e2e', test_paths))
         if connector_paths:
             recipes.append(('run_sf_decimal', connector_paths))
-        else:
-            recipes.append(('run_e2e', test_paths))
     return recipes
 
 
@@ -785,6 +791,7 @@ def _parse_readme_e2e_recipes(readme_text):
                     'pipelinewise-mongodb-source pipelinewise-postgres-target'
                 ),
                 'PIPELINEWISE_DEV_DBS': 'all',
+                'PIPELINEWISE_DEV_BACKEND_DB': '1',
                 'PIPELINEWISE_DEV_CONNECTORS': 'all',
                 'PIPELINEWISE_DEV_INSTALL_FASTSYNC_YUGABYTE': '1',
                 'PIPELINEWISE_INSTALL_MONGO_TOOLS': '1',
@@ -796,6 +803,7 @@ def _parse_readme_e2e_recipes(readme_text):
                 'BUILD_TARGETS': 'pipelinewise',
                 'DB_SERVICES': '',
                 'PIPELINEWISE_DEV_DBS': 'none',
+                'PIPELINEWISE_DEV_BACKEND_DB': '0',
                 'PIPELINEWISE_DEV_CONNECTORS': 'none',
                 'PIPELINEWISE_DEV_INSTALL_FASTSYNC_YUGABYTE': '0',
                 'PIPELINEWISE_INSTALL_MONGO_TOOLS': '0',
@@ -807,6 +815,7 @@ def _parse_readme_e2e_recipes(readme_text):
                 'BUILD_TARGETS': 'pipelinewise',
                 'DB_SERVICES': '',
                 'PIPELINEWISE_DEV_DBS': 'none',
+                'PIPELINEWISE_DEV_BACKEND_DB': '0',
                 'PIPELINEWISE_DEV_CONNECTORS': 'target-snowflake,transform-field,tap-s3-csv',
                 'PIPELINEWISE_DEV_INSTALL_FASTSYNC_YUGABYTE': '0',
                 'PIPELINEWISE_INSTALL_MONGO_TOOLS': '0',
@@ -818,6 +827,7 @@ def _parse_readme_e2e_recipes(readme_text):
                 'BUILD_TARGETS': 'pipelinewise pipelinewise-postgres-source',
                 'DB_SERVICES': 'pipelinewise-postgres-source',
                 'PIPELINEWISE_DEV_DBS': 'postgres',
+                'PIPELINEWISE_DEV_BACKEND_DB': '0',
                 'PIPELINEWISE_DEV_CONNECTORS': 'target-snowflake,transform-field,tap-postgres',
                 'PIPELINEWISE_DEV_INSTALL_FASTSYNC_YUGABYTE': '0',
                 'PIPELINEWISE_INSTALL_MONGO_TOOLS': '0',
@@ -832,6 +842,7 @@ def _parse_readme_e2e_recipes(readme_text):
                     'pipelinewise-mongodb-source'
                 ),
                 'PIPELINEWISE_DEV_DBS': 'mysql,mongodb',
+                'PIPELINEWISE_DEV_BACKEND_DB': '0',
                 'PIPELINEWISE_DEV_CONNECTORS': 'target-snowflake,transform-field,tap-mysql,tap-mongodb',
                 'PIPELINEWISE_DEV_INSTALL_FASTSYNC_YUGABYTE': '0',
                 'PIPELINEWISE_INSTALL_MONGO_TOOLS': '1',
@@ -846,10 +857,26 @@ def _parse_readme_e2e_recipes(readme_text):
                     'pipelinewise-postgres-target'
                 ),
                 'PIPELINEWISE_DEV_DBS': 'postgres,yugabyte,target-postgres',
+                'PIPELINEWISE_DEV_BACKEND_DB': '0',
                 'PIPELINEWISE_DEV_CONNECTORS': (
                     'target-snowflake,transform-field,tap-postgres,tap-yugabyte,target-postgres'
                 ),
                 'PIPELINEWISE_DEV_INSTALL_FASTSYNC_YUGABYTE': '1',
+                'PIPELINEWISE_INSTALL_MONGO_TOOLS': '0',
+            },
+        ),
+        (
+            'mariadb,backend_db',
+            {
+                'BUILD_TARGETS': 'pipelinewise',
+                'DB_SERVICES': (
+                    'pipelinewise-mysql-source pipelinewise-mysql-source-replica '
+                    'pipelinewise-backend-db'
+                ),
+                'PIPELINEWISE_DEV_DBS': 'mysql',
+                'PIPELINEWISE_DEV_BACKEND_DB': '1',
+                'PIPELINEWISE_DEV_CONNECTORS': 'target-snowflake,transform-field,tap-mysql',
+                'PIPELINEWISE_DEV_INSTALL_FASTSYNC_YUGABYTE': '0',
                 'PIPELINEWISE_INSTALL_MONGO_TOOLS': '0',
             },
         ),

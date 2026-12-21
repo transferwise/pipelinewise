@@ -39,8 +39,10 @@ echo "SET UP MYSQL REPLICA SERVER FOR REPLICATION"
 # The replica has no Compose healthcheck, so wait for it to accept TCP
 # connections when database seeding starts immediately on container boot.
 REPLICA_READY=0
-for _attempt in $(seq 1 60); do
+DEADLINE=$((SECONDS + 60))
+while (( SECONDS < DEADLINE )); do
     if mysql --protocol TCP --disable-ssl \
+        --connect-timeout=2 \
         --host "${TAP_MYSQL_REPLICA_HOST}" \
         --port "${TAP_MYSQL_REPLICA_PORT}" \
         --user root \

@@ -14,8 +14,9 @@ EOF
 # Wait for the single-node replica set to elect a writable primary before
 # seeding collections, since rs.initiate() returns asynchronously.
 PRIMARY_READY=0
-for _attempt in $(seq 1 60); do
-    if [ "$(mongosh "${MONGO_URI}" --quiet --eval 'db.hello().isWritablePrimary' 2>/dev/null | tr -d '\r\n')" = "true" ]; then
+DEADLINE=$((SECONDS + 60))
+while (( SECONDS < DEADLINE )); do
+    if [ "$(mongosh "${MONGO_URI}&connectTimeoutMS=2000&serverSelectionTimeoutMS=2000" --quiet --eval 'db.hello().isWritablePrimary' 2>/dev/null | tr -d '\r\n')" = "true" ]; then
         PRIMARY_READY=1
         break
     fi

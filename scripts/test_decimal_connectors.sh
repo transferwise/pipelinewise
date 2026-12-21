@@ -3,6 +3,23 @@ set -euo pipefail
 
 DECIMAL_PIDS=()
 DECIMAL_LOG_DIR=""
+DECIMAL_LOGS_PRINTED=0
+
+print_decimal_logs() {
+    local log_file
+    local connector
+    if [ "${DECIMAL_LOGS_PRINTED}" = "1" ] || [ -z "${DECIMAL_LOG_DIR}" ] || [ ! -d "${DECIMAL_LOG_DIR}" ]; then
+        return 0
+    fi
+    DECIMAL_LOGS_PRINTED=1
+    for log_file in "${DECIMAL_LOG_DIR}"/*.log; do
+        [ -f "${log_file}" ] || continue
+        connector="$(basename "${log_file}" .log)"
+        echo
+        echo "----- ${connector} decimal integration log -----"
+        sed "s/^/[${connector}] /" "${log_file}"
+    done
+}
 
 cleanup_parallel() {
     local pid
@@ -12,6 +29,7 @@ cleanup_parallel() {
     for pid in ${DECIMAL_PIDS[@]+"${DECIMAL_PIDS[@]}"}; do
         wait "$pid" 2>/dev/null || true
     done
+    print_decimal_logs
     if [ -n "${DECIMAL_LOG_DIR}" ] && [ -d "${DECIMAL_LOG_DIR}" ]; then
         rm -rf "${DECIMAL_LOG_DIR}"
     fi
@@ -73,13 +91,7 @@ run_postgres_decimal_suite() {
         fi
     done
 
-    for index in "${!logs[@]}"; do
-        connector="${connectors[$index]}"
-        echo
-        echo "----- ${connector} decimal integration log -----"
-        sed "s/^/[${connector}] /" "${logs[$index]}"
-    done
-
+    print_decimal_logs
     DECIMAL_PIDS=()
     return "${failed}"
 }

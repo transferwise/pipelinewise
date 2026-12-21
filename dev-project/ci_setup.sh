@@ -90,6 +90,7 @@ BUILD_TARGETS=(pipelinewise)
 DB_SERVICES=()
 DEV_DBS=()
 DEV_CONNECTORS=()
+USE_BACKEND_DB=0
 INSTALL_FASTSYNC_YUGABYTE=0
 INSTALL_MONGO_TOOLS=0
 
@@ -111,6 +112,7 @@ if [[ "${SERVICES_SPEC}" == "all" ]]; then
   )
   DEV_DBS_VALUE="all"
   DEV_CONNECTORS_VALUE="all"
+  USE_BACKEND_DB=1
   INSTALL_FASTSYNC_YUGABYTE=1
   INSTALL_MONGO_TOOLS=1
 elif [[ "${SERVICES_SPEC}" == "none" ]]; then
@@ -164,6 +166,7 @@ else
         ;;
       backend_db)
         add_db_service "pipelinewise-backend-db"
+        USE_BACKEND_DB=1
         ;;
       *)
         echo "Unknown E2E service token: ${token}" >&2
@@ -184,6 +187,7 @@ if (( PRINT_PLAN == 1 )); then
   echo "BUILD_TARGETS=${BUILD_TARGETS[*]}"
   echo "DB_SERVICES=${DB_SERVICES[*]+"${DB_SERVICES[*]}"}"
   echo "PIPELINEWISE_DEV_DBS=${DEV_DBS_VALUE}"
+  echo "PIPELINEWISE_DEV_BACKEND_DB=${USE_BACKEND_DB}"
   echo "PIPELINEWISE_DEV_CONNECTORS=${DEV_CONNECTORS_VALUE}"
   echo "PIPELINEWISE_DEV_INSTALL_FASTSYNC_YUGABYTE=${INSTALL_FASTSYNC_YUGABYTE}"
   echo "PIPELINEWISE_INSTALL_MONGO_TOOLS=${INSTALL_MONGO_TOOLS}"
@@ -191,6 +195,7 @@ if (( PRINT_PLAN == 1 )); then
 fi
 
 export PIPELINEWISE_DEV_DBS="${DEV_DBS_VALUE}"
+export PIPELINEWISE_DEV_BACKEND_DB="${USE_BACKEND_DB}"
 export PIPELINEWISE_DEV_CONNECTORS="${DEV_CONNECTORS_VALUE}"
 export PIPELINEWISE_DEV_INSTALL_FASTSYNC_YUGABYTE="${INSTALL_FASTSYNC_YUGABYTE}"
 export PIPELINEWISE_INSTALL_MONGO_TOOLS="${INSTALL_MONGO_TOOLS}"
@@ -226,13 +231,7 @@ if [[ -n "${PREPARE_BAKE_FILE}" ]]; then
 fi
 
 if (( SKIP_BUILD == 0 )); then
-  BAKE_ARGS=(--file - --allow network.host --load)
-  if [[ "${GITHUB_ACTIONS:-}" == "true" && -n "${ACTIONS_RUNTIME_TOKEN:-}" ]]; then
-    for bake_set in "${BAKE_SETS[@]}"; do
-      BAKE_ARGS+=(--set "${bake_set}")
-    done
-  fi
-  docker compose "${COMPOSE_FILES[@]}" build --print | docker buildx bake "${BAKE_ARGS[@]}" "${BUILD_TARGETS[@]}"
+  docker compose "${COMPOSE_FILES[@]}" build --print | docker buildx bake --file - --allow network.host --load "${BUILD_TARGETS[@]}"
 fi
 
 if (( ${#DB_SERVICES[@]} > 0 )); then
