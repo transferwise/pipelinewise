@@ -1323,13 +1323,30 @@ def test_ddl_targeting_respects_case_sensitivity_alter_db_resolution_mariadb_ren
     # Stored routine definitions containing DDL in their BEGIN...END body must not evict cached tables.
     reader = _make_reader([_eof_packet()], {('db', 'orders'): [_column('id', 1)]}, [], frozenset({('db', 'orders')}))
     reader._table_metadata_cache[('db', 'orders')] = (10, [_column('id', 1)])
-    routine_event = type('FakeQuery', (), {'schema': b'db', 'query': (
-        'CREATE DEFINER=`root`@`%` PROCEDURE p() BEGIN SELECT 1; ALTER TABLE orders ADD COLUMN x INT; END'
-    )})()
+    for routine_sql in (
+        'CREATE DEFINER=`root`@`%` PROCEDURE p() BEGIN SELECT 1; ALTER TABLE orders ADD COLUMN x INT; END',
+        'CREATE DEFINER=`admin user`@`localhost` PROCEDURE p2() BEGIN ALTER TABLE orders ADD COLUMN x INT; END',
+        (
+            'CREATE DEFINER=CURRENT_USER() TRIGGER t AFTER INSERT ON audit '
+            'FOR EACH ROW BEGIN ALTER TABLE orders ADD COLUMN x INT; END'
+        ),
+    ):
+        routine_event = type('FakeQuery', (), {'schema': b'db', 'query': routine_sql})()
+        binlog._invalidate_table_metadata_for_query(
+            reader, routine_event, binlog._normalize_sql_query(routine_event.query),
+        )
+        assert ('db', 'orders') in reader._table_metadata_cache
+
+    # Table literally named `nowait` must still be parsed as the target of ALTER TABLE / CREATE TABLE.
+    nowait_targets = binlog._ddl_affected_targets('db', ['ALTER TABLE nowait ADD COLUMN x INT'])
+    assert nowait_targets.matches('db', 'nowait') is True
+
+    # Unknown server casing (unset _table_metadata_case_sensitive) fails safe to case-insensitive eviction.
+    mixed_event = type('FakeQuery', (), {'schema': b'db', 'query': 'ALTER TABLE Orders ADD COLUMN x INT'})()
     binlog._invalidate_table_metadata_for_query(
-        reader, routine_event, binlog._normalize_sql_query(routine_event.query),
+        reader, mixed_event, binlog._normalize_sql_query(mixed_event.query),
     )
-    assert ('db', 'orders') in reader._table_metadata_cache
+    assert ('db', 'orders') not in reader._table_metadata_cache
 
 
 def test_truncate_prefers_exact_case_match_over_case_variant_sibling():

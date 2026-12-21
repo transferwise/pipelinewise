@@ -1182,7 +1182,9 @@ _TABLE_DDL_RE = re.compile(
 )
 _ROUTINE_DDL_RE = re.compile(
     r'^(?:CREATE|ALTER|DROP)\s+'
-    r'(?:(?:OR\s+REPLACE|DEFINER\s*=\s*(?:[^\s]+(?:\s*@\s*[^\s]+)?)|AGGREGATE)\s+)*'
+    r'(?:(?:OR\s+REPLACE'
+    rf'|DEFINER\s*=\s*(?:CURRENT_USER(?:\s*\(\s*\))?|(?:{_SQL_IDENTIFIER}|\'(?:\'\'|\\.|[^\'\\])*\')(?:\s*@\s*(?:{_SQL_IDENTIFIER}|\'(?:\'\'|\\.|[^\'\\])*\'))?)'
+    r'|AGGREGATE)\s+)*'
     r'(?:PROCEDURE|FUNCTION|TRIGGER|EVENT)\b',
     re.IGNORECASE,
 )
@@ -1552,12 +1554,22 @@ def _is_unquoted_keyword(token: str, keyword: str) -> bool:
     return not token.startswith(('`', '"', "'")) and token.upper() == keyword
 
 
-def _skip_sql_ddl_modifiers(tokens: list[str], idx: int, allow_if_not_exists: bool = False) -> int:
-    """Advance past WAIT n, NOWAIT, IF EXISTS, or IF NOT EXISTS modifiers."""
+def _skip_sql_ddl_modifiers(
+        tokens: list[str],
+        idx: int,
+        allow_if_not_exists: bool = False,
+        allow_lock_wait: bool = False,
+) -> int:
+    """Advance past IF EXISTS, IF NOT EXISTS, and (where permitted) WAIT n / NOWAIT modifiers."""
     while idx < len(tokens):
-        if _is_unquoted_keyword(tokens[idx], 'NOWAIT'):
+        if allow_lock_wait and _is_unquoted_keyword(tokens[idx], 'NOWAIT'):
             idx += 1
-        elif _is_unquoted_keyword(tokens[idx], 'WAIT') and idx + 1 < len(tokens) and tokens[idx + 1].isdigit():
+        elif (
+            allow_lock_wait
+            and _is_unquoted_keyword(tokens[idx], 'WAIT')
+            and idx + 1 < len(tokens)
+            and tokens[idx + 1].isdigit()
+        ):
             idx += 2
         elif (
             idx + 1 < len(tokens)
@@ -1643,7 +1655,7 @@ def _collect_alter_secondary_targets(
         targets: _DdlAffectedTargets,
 ) -> None:
     """Collect additional physical tables targeted by ALTER TABLE clauses outside strings/parens."""
-    idx = _skip_sql_ddl_modifiers(tokens, idx)
+    idx = _skip_sql_ddl_modifiers(tokens, idx, allow_lock_wait=True)
     paren_depth = 0
     at_clause_start = True
     while idx < len(tokens):
@@ -1713,14 +1725,14 @@ def _collect_rename_targets(tokens: list[str], event_schema: str, targets: _DdlA
         _is_unquoted_keyword(tokens[1], 'TABLE') or _is_unquoted_keyword(tokens[1], 'TABLES')
     ):
         return False
-    idx = _skip_sql_ddl_modifiers(tokens, 2)
+    idx = _skip_sql_ddl_modifiers(tokens, 2, allow_lock_wait=True)
     found = False
     while idx < len(tokens):
         idx = _skip_sql_ddl_modifiers(tokens, idx)
         old_ref, idx = _parse_sql_table_ref(tokens, idx)
         if old_ref is None:
             return False
-        idx = _skip_sql_ddl_modifiers(tokens, idx)
+        idx = _skip_sql_ddl_modifiers(tokens, idx, allow_lock_wait=True)
         if idx >= len(tokens) or not _is_unquoted_keyword(tokens[idx], 'TO'):
             return False
         new_ref, idx = _parse_sql_table_ref(tokens, idx + 1)
@@ -1795,10 +1807,7 @@ def _ddl_affected_targets(
     targets = _DdlAffectedTargets(case_sensitive=case_sensitive)
     for stmt in ddl_statements:
         if not _collect_ddl_statement_targets(stmt, event_schema, targets):
-            if event_schema:
-                targets.add_schema(event_schema)
-            else:
-                targets.clear_all = True
+            targets.clear_all = True
     return targets
 
 
@@ -1810,7 +1819,7 @@ def _is_case_sensitive_table_names(mysql_conn: Any) -> bool | None:
         with mysql_conn.cursor() as cur:
             cur.execute('SELECT @@lower_case_table_names')
             row = cur.fetchone()
-    except (pymysql.err.Error, OSError, AttributeError) as exc:
+    except (pymysql.err.Error, OSError, AttributeError, TypeError) as exc:
         LOGGER.debug('Could not read @@lower_case_table_names: %s', exc)
         return None
     if not row:
@@ -1838,10 +1847,8 @@ def _invalidate_table_metadata_for_query(reader: Any, event: QueryEvent, normali
     if not ddl_statements:
         return
     event_schema = _decode_sql_text(event.schema) if event.schema else ''
-    case_sensitive = getattr(reader, '_table_metadata_case_sensitive', True)
-    targets = _ddl_affected_targets(
-        event_schema, ddl_statements, case_sensitive=True if case_sensitive is None else case_sensitive,
-    )
+    case_sensitive = getattr(reader, '_table_metadata_case_sensitive', None) is True
+    targets = _ddl_affected_targets(event_schema, ddl_statements, case_sensitive=case_sensitive)
     if targets.is_empty():
         return
     for key in [k for k in cache if targets.matches(k[0], k[1])]:

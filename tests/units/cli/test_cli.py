@@ -2442,9 +2442,10 @@ tap_three  tap-mysql     target_two   target-s3-csv     True       not-configure
             'partial_sync': {},
         }
         # Automatic FastSync dispatch from run_tap() passes tap_stream_id list ['sales-prod-orders'];
-        # _resolve_fastsync_stream_ids_to_tables must preserve 'sales-prod.orders' instead of 'sales.prod.orders'.
+        # _resolve_fastsync_stream_ids_to_tables must preserve 'sales-prod.orders' (including case-variant selection).
         resolved_tables = self.pipelinewise._resolve_fastsync_stream_ids_to_tables(['sales-prod-orders'])
         assert resolved_tables == 'sales-prod.orders'
+        assert self.pipelinewise._resolve_fastsync_stream_ids_to_tables(['SALES-PROD-ORDERS']) == 'sales-prod.orders'
         assert self.pipelinewise._get_sync_tables_setting_from_selection_file(resolved_tables) == {
             'full_sync': ['sales-prod.orders'],
             'partial_sync': {},

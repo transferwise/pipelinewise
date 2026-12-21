@@ -162,7 +162,7 @@ def _selection_matches_stream(
     sel_stream_id = sel.get('tap_stream_id')
     if not isinstance(tap_stream_id, str) or not isinstance(sel_stream_id, str):
         return False
-    if tap_stream_id.lower() != sel_stream_id.lower():
+    if tap_stream_id.casefold() != sel_stream_id.casefold():
         return False
     sel_pair = _selection_physical_pair(sel)
     stream_pair = _stream_physical_pair(stream)
@@ -170,8 +170,8 @@ def _selection_matches_stream(
         if discovered_exact_pairs is not None and sel_pair in discovered_exact_pairs:
             return stream_pair == sel_pair
         return (
-            stream_pair[0].lower() == sel_pair[0].lower()
-            and stream_pair[1].lower() == sel_pair[1].lower()
+            stream_pair[0].casefold() == sel_pair[0].casefold()
+            and stream_pair[1].casefold() == sel_pair[1].casefold()
         )
     return True
 
@@ -1760,16 +1760,23 @@ class PipelineWise:
         selection_data = utils.load_json(self.tap['files']['selection']) or {}
         selection = selection_data.get('selection') or []
         by_stream_id: dict[str, list[str]] = {}
+        by_folded_stream_id: dict[str, list[str]] = {}
         for entry in selection:
             stream_id = entry.get('tap_stream_id')
             pair = _selection_physical_pair(entry)
             if isinstance(stream_id, str) and pair is not None:
-                by_stream_id.setdefault(stream_id, []).append(f'{pair[0]}.{pair[1]}')
+                table_name = f'{pair[0]}.{pair[1]}'
+                by_stream_id.setdefault(stream_id, []).append(table_name)
+                by_folded_stream_id.setdefault(stream_id.casefold(), []).append(table_name)
         resolved: list[str] = []
         for stream_id in fastsync_stream_ids:
             physical = by_stream_id.get(stream_id)
             if physical and len(physical) == 1:
                 resolved.append(physical[0])
+                continue
+            folded_physical = by_folded_stream_id.get(stream_id.casefold())
+            if folded_physical and len(folded_physical) == 1:
+                resolved.append(folded_physical[0])
             else:
                 resolved.append(stream_id.replace('-', '.'))
         return ','.join(resolved)
