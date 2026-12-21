@@ -1810,7 +1810,7 @@ def _is_case_sensitive_table_names(mysql_conn: Any) -> bool | None:
         with mysql_conn.cursor() as cur:
             cur.execute('SELECT @@lower_case_table_names')
             row = cur.fetchone()
-    except Exception as exc:  # pylint: disable=broad-except
+    except (pymysql.err.Error, OSError, AttributeError) as exc:
         LOGGER.debug('Could not read @@lower_case_table_names: %s', exc)
         return None
     if not row:
