@@ -696,6 +696,7 @@ def test_snowflake_e2e_matrix_contract():
                 buildx_step['with']['buildkitd-flags']
             )
         for bake_step in bake_steps:
+            assert bake_step['with']['source'] == '.'
             assert bake_step['with']['allow'] == 'network.host'
             assert bake_step['with']['load'] is True
 

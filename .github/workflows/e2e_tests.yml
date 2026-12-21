@@ -80,6 +80,7 @@ jobs:
         if: steps.check.outcome == 'failure'
         uses: docker/bake-action@v7
         with:
+          source: .
           files: ${{ runner.temp }}/e2e-bake.json
           targets: ${{ steps.bake_plan.outputs.targets }}
           set: ${{ steps.bake_plan.outputs.set }}
@@ -429,6 +430,7 @@ jobs:
         if: steps.check.outcome == 'failure' && matrix.test_paths != ''
         uses: docker/bake-action@v7
         with:
+          source: .
           files: ${{ runner.temp }}/e2e-bake.json
           targets: ${{ steps.bake_plan.outputs.targets }}
           set: ${{ steps.bake_plan.outputs.set }}
