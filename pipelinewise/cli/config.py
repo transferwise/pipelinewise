@@ -25,7 +25,6 @@ class Config:
     TABLE_FORMAT_NATIVE = fastsync_capabilities.TABLE_FORMAT_NATIVE
     TABLE_FORMAT_ICEBERG = fastsync_capabilities.TABLE_FORMAT_ICEBERG
     ICEBERG_VERSION = 3
-    DELETE_IN_MERGE = 'delete_in_merge'
     VERSION_LEGACY_FLOAT_COLUMNS_SETTING = 'version_legacy_float_columns'
     # psycopg2-yugabytedb 2.9.3.5 and 2.9.3.5.post1 replace the configured port with 5433 on replication connections.
     YUGABYTE_REPLICATION_PORT = 5433
@@ -85,7 +84,6 @@ class Config:
             cls.validate_target_table_format_placement(target_data)
             cls.validate_native_to_iceberg_conversion_placement(target_data, 'Target')
             cls.validate_snowflake_decimal_versioning_placement(target_data)
-            cls._validate_delete_in_merge_target_placement(target_data)
             cls.validate_snowflake_query_history_poll_timeout(target_data)
             utils.validate(instance=target_data, schema=target_schema)
 
@@ -135,7 +133,6 @@ class Config:
             cls.validate_target_table_format(tap_data, targets[target_id])
             cls.validate_native_to_iceberg_conversion(tap_data, targets[target_id])
             cls.validate_snowflake_decimal_versioning(tap_data, targets[target_id])
-            cls._validate_delete_in_merge_route(tap_data, targets[target_id])
             cls.validate_source_transformations(tap_data, targets[target_id])
             cls.validate_yugabyte_log_based_port(tap_data)
             cls.validate_yugabyte_route(tap_data, targets[target_id])
@@ -634,7 +631,6 @@ class Config:
                 ),
                 'target_table_format': tap.get('target_table_format'),
                 'iceberg_version': tap.get('iceberg_version'),
-                self.DELETE_IN_MERGE: tap.get(self.DELETE_IN_MERGE) if target_type == 'target-snowflake' else None,
                 self.VERSION_LEGACY_FLOAT_COLUMNS_SETTING: (
                     tap.get(self.VERSION_LEGACY_FLOAT_COLUMNS_SETTING, False)
                     if target_type == 'target-snowflake'
@@ -645,29 +641,6 @@ class Config:
         )
 
         return tap_inheritable_config
-
-    @classmethod
-    def _validate_delete_in_merge_target_placement(cls, target: dict[str, object]) -> None:
-        """Reject shared target settings that would enable deletes in MERGE for every tap."""
-        if not isinstance(target, dict):
-            return
-        setting = cls.DELETE_IN_MERGE
-        connection = target.get('db_conn')
-        if setting in target or (isinstance(connection, dict) and setting in connection):
-            raise InvalidConfigException(
-                f'Target "{target.get("id")}" cannot set {setting}. '
-                'Configure it at the root of each tap linked to target-snowflake.'
-            )
-
-    @classmethod
-    def _validate_delete_in_merge_route(cls, tap: dict[str, object], target: dict[str, object]) -> None:
-        """Accept the setting only on taps linked to target-snowflake."""
-        setting = cls.DELETE_IN_MERGE
-        if setting in tap and target.get('type') != 'target-snowflake':
-            raise InvalidConfigException(
-                f'Tap "{tap.get("id")}" sets {setting}, but target '
-                f'"{target.get("id")}" is not target-snowflake.'
-            )
 
     @classmethod
     def validate_snowflake_decimal_versioning_placement(cls, target: Dict) -> None:

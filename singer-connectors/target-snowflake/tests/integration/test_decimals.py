@@ -372,7 +372,7 @@ def test_mysql_extended_composite_key_upgrade_preserves_historical_updates_and_d
         {'ID': 2, 'AMOUNT': Decimal('2.00'), 'CALENDAR_YEAR': None, 'TAGS': None, 'PAYLOAD': None},
     ]
     # The new key fields in the tombstone differ from ID 2's historical NULL values.
-    load({**config, 'delete_in_merge': True}, amount_schema, [
+    load(config, amount_schema, [
         {'id': 1, 'amount': '4.00', 'calendar_year': 2025, 'tags': 'b', 'payload': 'abcd'},
         {'id': 2, 'calendar_year': 2026, 'tags': 'a', 'payload': 'ff00',
          '_sdc_deleted_at': '2026-10-05T00:00:00Z'},

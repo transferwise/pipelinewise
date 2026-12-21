@@ -149,7 +149,7 @@ run_e2e \
 run_sf_decimal \
   tests/integration/test_decimals.py::test_legacy_text_binary_key_matches_uppercase_fastsync_hex \
   tests/integration/test_runtime_contracts.py::test_keyed_merge_applies_tombstones_and_preserves_patch_replay \
-  tests/integration/test_runtime_contracts.py::test_legacy_marker_cleanup_waits_for_nonempty_stream
+  tests/integration/test_runtime_contracts.py::test_keyless_copy_cleans_delete_markers_only_on_nonempty_load
 
 run_e2e \
   tests/end_to_end/target_snowflake/tap_postgres/test_resync_pg_to_sf_table_size_check.py \

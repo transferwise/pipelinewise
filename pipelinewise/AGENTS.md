@@ -75,8 +75,8 @@ Read root `AGENTS.md` first, then relevant connector, test, E2E, and docs guides
   options in YAML and bundled PostgreSQL/Snowflake target JSON; do not require
   reimport or warn. Keep `_SDC_DELETED_AT` as the internal deletion marker,
   apply source deletes before acknowledging state, and enable target metadata.
-  The Snowflake `delete_in_merge` opt-in changes how historical markers are
-  reconciled; see the [Snowflake rollout guide](../docs/connectors/targets/snowflake.rst#snowflake-delete-in-merge).
+  Keyed Snowflake loads apply source deletes in `MERGE`, without a marker
+  sweep. See [Snowflake delete handling](../docs/connectors/targets/snowflake.rst#snowflake-delete-handling).
 - Dev MySQL requires TLS (`ssl={'': True}`). PyMySQL interpolates bound SQL, so
   double literal tokens, e.g. `DATE_FORMAT(t, '%%Y')`.
 - SIGTERM normally does not raise `SystemExit`; durable handling needs an

@@ -17,8 +17,10 @@ PATCH_RECORDS = [
     {'id': 1, 'payload': 'live'},
     {'id': 2, '_sdc_deleted_at': ''},
     {'id': 3, '_sdc_deleted_at': 'not a timestamp'},
+    {'id': 4, 'payload': None},
+    {'id': 5},
 ]
-LEGACY_DELETE = 'DELETE FROM PUBLIC."ITEMS" WHERE _sdc_deleted_at IS NOT NULL'
+KEYLESS_DELETE = 'DELETE FROM PUBLIC."ITEMS" WHERE _sdc_deleted_at IS NOT NULL'
 MATCHED_DELETE = 'WHEN MATCHED AND s."_SDC_DELETED_AT" IS NOT NULL THEN DELETE '
 LIVE_CONDITION = ' AND s."_SDC_DELETED_AT" IS NULL'
 
@@ -44,12 +46,11 @@ def snowflake_load(monkeypatch):
     return cursor, staged_files
 
 
-def persist_patch(tmp_path, settings, records, *, keyed=True):
+def persist_patch(tmp_path, records, *, keyed):
     config = {
         'account': 'account', 'dbname': 'DB', 'user': 'user', 'private_key': 'unused',
         'warehouse': 'WH', 'default_target_schema': 'PUBLIC', 'file_format': 'FORMAT',
         'primary_key_required': keyed, 'parallelism': 1, 'no_compression': True, 'temp_dir': str(tmp_path),
-        **settings,
     }
     messages = [
         {
@@ -65,22 +66,15 @@ def persist_patch(tmp_path, settings, records, *, keyed=True):
     target_snowflake.persist_lines(config, map(json.dumps, messages), file_format_type=FileFormatTypes.CSV)
 
 
-@pytest.mark.parametrize(('settings', 'keyed', 'inline_delete'), [
-    pytest.param({}, True, False, id='default'),
-    pytest.param({'delete_in_merge': False}, True, False, id='disabled'),
-    pytest.param({'delete_in_merge': True}, True, True, id='enabled-keyed'),
-    pytest.param({'delete_in_merge': True}, False, False, id='enabled-keyless'),
-])
-def test_delete_routing_executes_one_load_per_patch_file(
-    snowflake_load, tmp_path, capsys, settings, keyed, inline_delete,
-):
+@pytest.mark.parametrize('keyed', [True, False], ids=['keyed', 'keyless'])
+def test_delete_routing_executes_one_load_per_patch_file(snowflake_load, tmp_path, capsys, keyed):
     cursor, staged_files = snowflake_load
 
-    persist_patch(tmp_path, settings, PATCH_RECORDS, keyed=keyed)
+    persist_patch(tmp_path, PATCH_RECORDS, keyed=keyed)
 
     statements = [execution.args[0] for execution in cursor.execute.call_args_list]
-    if not inline_delete:
-        assert statements.pop() == LEGACY_DELETE
+    if not keyed:
+        assert statements.pop() == KEYLESS_DELETE
     assert len(statements) == len(staged_files) == 2
 
     for stage_key, sql in zip(staged_files, statements, strict=True):
@@ -89,10 +83,8 @@ def test_delete_routing_executes_one_load_per_patch_file(
             assert sql.startswith('COPY INTO PUBLIC."ITEMS" ')
             continue
         assert sql.startswith('MERGE INTO PUBLIC."ITEMS" ')
-        delete_clause = MATCHED_DELETE if inline_delete else ''
-        live_condition = LIVE_CONDITION if inline_delete else ''
-        assert f'ON s."ID" = t."ID" {delete_clause}WHEN MATCHED{live_condition} THEN UPDATE SET ' in sql
-        assert f'WHEN NOT MATCHED{live_condition} THEN ' in sql
+        assert f'ON s."ID" = t."ID" {MATCHED_DELETE}WHEN MATCHED{LIVE_CONDITION} THEN UPDATE SET ' in sql
+        assert f'WHEN NOT MATCHED{LIVE_CONDITION} THEN ' in sql
         assert 'INSERT ("_SDC_BATCHED_AT", "_SDC_DELETED_AT", "_SDC_EXTRACTED_AT", "ID", "PAYLOAD") ' in sql
         assert 'VALUES (s."_SDC_BATCHED_AT", s."_SDC_DELETED_AT", s."_SDC_EXTRACTED_AT", s."ID", s."PAYLOAD")' in sql
     if keyed:
@@ -101,26 +93,34 @@ def test_delete_routing_executes_one_load_per_patch_file(
 
     # Ignore the generated batch timestamp; the marker, including quoted empty string, must reach the stage.
     staged_rows = [[row.split(',', 1)[1] for row in contents.splitlines()] for contents in staged_files.values()]
-    assert staged_rows == [[',,1,"live"'], ['"",,2,', '"not a timestamp",,3,']]
+    assert staged_rows == [[',,1,"live"', ',,4,'], ['"",,2,', '"not a timestamp",,3,', ',,5,']]
     assert not list(tmp_path.iterdir())
     assert json.loads(capsys.readouterr().out) == STATE
 
 
-def test_legacy_flush_sweeps_even_without_an_incoming_tombstone(snowflake_load, tmp_path):
-    cursor, _ = snowflake_load
-
-    persist_patch(tmp_path, {}, [PATCH_RECORDS[0]])
-
-    merge, delete = [execution.args[0] for execution in cursor.execute.call_args_list]
-    assert merge.startswith('MERGE INTO PUBLIC."ITEMS" ')
-    assert delete == LEGACY_DELETE
-
-
-@pytest.mark.parametrize('delete_in_merge', [False, True])
-def test_schema_and_state_alone_do_not_load_or_sweep(snowflake_load, tmp_path, capsys, delete_in_merge):
+@pytest.mark.parametrize('keyed', [True, False], ids=['keyed', 'keyless'])
+def test_upsert_only_flush_keeps_delete_routing(snowflake_load, tmp_path, keyed):
     cursor, staged_files = snowflake_load
 
-    persist_patch(tmp_path, {'delete_in_merge': delete_in_merge}, [])
+    persist_patch(tmp_path, [PATCH_RECORDS[0]], keyed=keyed)
+
+    assert len(staged_files) == 1
+    statements = [execution.args[0] for execution in cursor.execute.call_args_list]
+    if keyed:
+        merge, = statements
+        assert merge.startswith('MERGE INTO PUBLIC."ITEMS" ')
+        assert MATCHED_DELETE in merge
+    else:
+        copy, delete = statements
+        assert copy.startswith('COPY INTO PUBLIC."ITEMS" ')
+        assert delete == KEYLESS_DELETE
+
+
+@pytest.mark.parametrize('keyed', [True, False], ids=['keyed', 'keyless'])
+def test_schema_and_state_alone_do_not_load_or_sweep(snowflake_load, tmp_path, capsys, keyed):
+    cursor, staged_files = snowflake_load
+
+    persist_patch(tmp_path, [], keyed=keyed)
 
     cursor.execute.assert_not_called()
     assert not staged_files
@@ -132,7 +132,7 @@ def test_failed_second_merge_does_not_acknowledge_state_or_fall_back(snowflake_l
     cursor.execute.side_effect = [None, RuntimeError('second MERGE failed')]
 
     with pytest.raises(RuntimeError, match='second MERGE failed'):
-        persist_patch(tmp_path, {'delete_in_merge': True}, PATCH_RECORDS)
+        persist_patch(tmp_path, PATCH_RECORDS, keyed=True)
 
     first, second = [execution.args[0] for execution in cursor.execute.call_args_list]
     assert all(sql.startswith('MERGE INTO PUBLIC."ITEMS" ') and MATCHED_DELETE in sql for sql in (first, second))

@@ -120,7 +120,6 @@ Tap configuration
      dbname: "orders"
    target: "snowflake"
    version_legacy_float_columns: false
-   delete_in_merge: false
    batch_size_rows: 20000
    stream_buffer_size: 0
    schemas:
@@ -243,12 +242,6 @@ Tap configuration
    * - ``primary_key_required``
      - ``true``
      - Rejects streams without a target merge key when enabled.
-   * - ``delete_in_merge``
-     - ``false``
-     - Applies source deletes and upserts in the same Snowflake ``MERGE`` for
-       keyed Singer streams. Set this Boolean at the tap root for
-       ``target-snowflake`` only. Follow the reconciliation steps in
-       :ref:`snowflake_delete_in_merge` before enabling it.
    * - ``default_target_schema``
      - None
      - Supplies a target schema for taps without database-style mappings.

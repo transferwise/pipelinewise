@@ -21,7 +21,7 @@ class TestTargetSnowflake(unittest.TestCase):
         self.config = {}
         self.maxDiff = None
 
-    def test_legacy_hard_delete_setting_still_deletes_before_emitting_state(self):
+    def test_legacy_hard_delete_setting_does_not_change_keyed_load_before_state(self):
         state = {'bookmarks': {'public-table': {'lsn': 2}}}
         lines = [
             json.dumps({
@@ -41,7 +41,7 @@ class TestTargetSnowflake(unittest.TestCase):
                     patch('target_snowflake.emit_state') as emit_state_mock:
                 db_sync = db_sync_mock.return_value
                 db_sync.record_primary_key_string.return_value = '1'
-                db_sync.uses_delete_in_merge.return_value = False
+                db_sync.effective_key_properties.return_value = ['id']
                 operations = Mock()
                 operations.attach_mock(flush_records_mock, 'load')
                 operations.attach_mock(db_sync.delete_rows, 'delete')
@@ -49,8 +49,8 @@ class TestTargetSnowflake(unittest.TestCase):
 
                 target_snowflake.persist_lines({'hard_delete': value, 'parallelism': 1}, lines)
 
-                self.assertEqual([operation[0] for operation in operations.mock_calls], ['load', 'delete', 'state'])
-                db_sync.delete_rows.assert_called_once_with('public-table')
+                self.assertEqual([operation[0] for operation in operations.mock_calls], ['load', 'state'])
+                db_sync.delete_rows.assert_not_called()
                 emit_state_mock.assert_called_once_with(state)
                 record = flush_records_mock.call_args.args[1]['1']
                 self.assertEqual(record['_sdc_deleted_at'], '2026-09-17T12:00:00Z')
@@ -187,9 +187,9 @@ class TestTargetSnowflake(unittest.TestCase):
         )
 
     @patch('target_snowflake.flush_records')
-    def test_hard_delete_runs_only_after_patch_batch_loads(self, flush_records_mock):
+    def test_keyless_cleanup_runs_only_after_patch_batch_loads(self, flush_records_mock):
         db_sync = Mock()
-        db_sync.uses_delete_in_merge.return_value = False
+        db_sync.effective_key_properties.return_value = []
         operations = Mock()
         operations.attach_mock(flush_records_mock, 'load')
         operations.attach_mock(db_sync.delete_rows, 'delete')
@@ -214,9 +214,9 @@ class TestTargetSnowflake(unittest.TestCase):
         self.assertEqual(row_count['public-table'], 0)
 
     @patch('target_snowflake.flush_records')
-    def test_delete_failure_does_not_reset_batch_or_advance_state(self, flush_records_mock):
+    def test_keyless_cleanup_failure_does_not_reset_batch_or_advance_state(self, flush_records_mock):
         db_sync = Mock()
-        db_sync.uses_delete_in_merge.return_value = False
+        db_sync.effective_key_properties.return_value = []
         db_sync.delete_rows.side_effect = RuntimeError('delete failed')
         row_count = {'public-table': 1}
         records = {'public-table': {'1': {'id': 1, '_sdc_deleted_at': '2026-09-17T12:00:00Z'}}}
@@ -225,7 +225,7 @@ class TestTargetSnowflake(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'delete failed'):
             target_snowflake.flush_streams(
                 records, row_count, {'public-table': db_sync}, {'parallelism': 1},
-                {'bookmarks': {'public-table': {'lsn': 2}}}, previous_state, {},
+                {'bookmarks': {'public-table': {'lsn': 2}}}, previous_state, {}, filter_streams=['public-table'],
             )
 
         flush_records_mock.assert_called_once()
@@ -317,7 +317,7 @@ class TestTargetSnowflake(unittest.TestCase):
         instance.create_schema_if_not_exists.return_value = None
         instance.sync_table.return_value = None
         instance.put_to_stage.return_value = 'some-s3-folder/some-name_date_batch_hash.csg.gz'
-        instance.uses_delete_in_merge.return_value = False
+        instance.effective_key_properties.return_value = ['id']
 
         target_snowflake.persist_lines(self.config, lines)
 
@@ -347,7 +347,7 @@ class TestTargetSnowflake(unittest.TestCase):
         instance.create_schema_if_not_exists.return_value = None
         instance.sync_table.return_value = None
         instance.put_to_stage.return_value = 'some-s3-folder/some-name_date_batch_hash.csg.gz'
-        instance.uses_delete_in_merge.return_value = False
+        instance.effective_key_properties.return_value = ['cid']
 
         target_snowflake.persist_lines(self.config, lines)
 

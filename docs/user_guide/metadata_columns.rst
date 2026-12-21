@@ -30,8 +30,8 @@ Source deletes
 
 ``_SDC_DELETED_AT`` is an internal deletion marker. PostgreSQL and Snowflake
 targets apply physical source deletes before acknowledging Singer state.
-See :ref:`snowflake_delete_in_merge` for Snowflake's optional single-statement
-load and its historical-marker cleanup rules.
+See :ref:`snowflake_delete_handling` for how Snowflake handles keyed and
+keyless loads.
 
 Only LOG_BASED replication emits individual source-delete events. Key-based
 incremental replication cannot detect deleted source rows. FullSync replaces the

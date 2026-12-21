@@ -267,18 +267,21 @@ class TestCsv(unittest.TestCase):
                                              file_format_name='foo_file_format',
                                              columns=[{'name': 'COL_1', 'trans': ''},
                                                       {'name': 'COL_2', 'trans': ''},
-                                                      {'name': 'COL_3', 'trans': 'parse_json'}],
+                                                      {'name': 'COL_3', 'trans': 'parse_json'},
+                                                      {'name': '"_SDC_DELETED_AT"', 'trans': ''}],
                                              pk_merge_condition='s.COL_1 = t.COL_1'),
 
                          "MERGE INTO foo_table t USING ("
-                         "SELECT ($1) COL_1, ($2) COL_2, parse_json($3) COL_3 "
+                         'SELECT ($1) COL_1, ($2) COL_2, parse_json($3) COL_3, ($4) "_SDC_DELETED_AT" '
                          "FROM '@foo_stage/foo_s3_key.csv' "
                          "(FILE_FORMAT => 'foo_file_format')) s "
-                         "ON s.COL_1 = t.COL_1 "
-                         "WHEN MATCHED THEN UPDATE SET COL_1=s.COL_1, COL_2=s.COL_2, COL_3=s.COL_3 "
-                         "WHEN NOT MATCHED THEN "
-                         "INSERT (COL_1, COL_2, COL_3) "
-                         "VALUES (s.COL_1, s.COL_2, s.COL_3)")
+                         'ON s.COL_1 = t.COL_1 '
+                         'WHEN MATCHED AND s."_SDC_DELETED_AT" IS NOT NULL THEN DELETE '
+                         'WHEN MATCHED AND s."_SDC_DELETED_AT" IS NULL THEN UPDATE SET '
+                         'COL_1=s.COL_1, COL_2=s.COL_2, COL_3=s.COL_3, "_SDC_DELETED_AT"=s."_SDC_DELETED_AT" '
+                         'WHEN NOT MATCHED AND s."_SDC_DELETED_AT" IS NULL THEN '
+                         'INSERT (COL_1, COL_2, COL_3, "_SDC_DELETED_AT") '
+                         'VALUES (s.COL_1, s.COL_2, s.COL_3, s."_SDC_DELETED_AT")')
 
     def test_create_merge_sql_with_restricted_update_columns(self):
         self.assertEqual(csv.create_merge_sql(table_name='foo_table',
@@ -287,19 +290,21 @@ class TestCsv(unittest.TestCase):
                                              file_format_name='foo_file_format',
                                              columns=[{'name': 'COL_1', 'trans': ''},
                                                       {'name': 'COL_2', 'trans': ''},
-                                                      {'name': 'COL_3', 'trans': 'parse_json'}],
+                                                      {'name': 'COL_3', 'trans': 'parse_json'},
+                                                      {'name': '"_SDC_DELETED_AT"', 'trans': ''}],
                                              pk_merge_condition='s.COL_1 = t.COL_1',
                                              update_columns={'COL_2'}),
 
                          "MERGE INTO foo_table t USING ("
-                         "SELECT ($1) COL_1, ($2) COL_2, parse_json($3) COL_3 "
+                         'SELECT ($1) COL_1, ($2) COL_2, parse_json($3) COL_3, ($4) "_SDC_DELETED_AT" '
                          "FROM '@foo_stage/foo_s3_key.csv' "
                          "(FILE_FORMAT => 'foo_file_format')) s "
-                         "ON s.COL_1 = t.COL_1 "
-                         "WHEN MATCHED THEN UPDATE SET COL_2=s.COL_2 "
-                         "WHEN NOT MATCHED THEN "
-                         "INSERT (COL_1, COL_2, COL_3) "
-                         "VALUES (s.COL_1, s.COL_2, s.COL_3)")
+                         'ON s.COL_1 = t.COL_1 '
+                         'WHEN MATCHED AND s."_SDC_DELETED_AT" IS NOT NULL THEN DELETE '
+                         'WHEN MATCHED AND s."_SDC_DELETED_AT" IS NULL THEN UPDATE SET COL_2=s.COL_2 '
+                         'WHEN NOT MATCHED AND s."_SDC_DELETED_AT" IS NULL THEN '
+                         'INSERT (COL_1, COL_2, COL_3, "_SDC_DELETED_AT") '
+                         'VALUES (s.COL_1, s.COL_2, s.COL_3, s."_SDC_DELETED_AT")')
 
     def test_create_merge_sql_with_no_update_columns(self):
         merge_sql = csv.create_merge_sql(table_name='foo_table',
@@ -307,12 +312,16 @@ class TestCsv(unittest.TestCase):
                                          s3_key='foo_s3_key.csv',
                                          file_format_name='foo_file_format',
                                          columns=[{'name': 'COL_1', 'trans': ''},
-                                                  {'name': 'COL_2', 'trans': ''}],
+                                                   {'name': 'COL_2', 'trans': ''},
+                                                   {'name': '"_SDC_DELETED_AT"', 'trans': ''}],
                                          pk_merge_condition='s.COL_1 = t.COL_1',
                                          update_columns=[])
 
-        self.assertNotIn('WHEN MATCHED THEN UPDATE', merge_sql)
-        self.assertIn('INSERT (COL_1, COL_2) VALUES (s.COL_1, s.COL_2)', merge_sql)
+        self.assertNotIn(' THEN UPDATE SET ', merge_sql)
+        self.assertIn(
+            'INSERT (COL_1, COL_2, "_SDC_DELETED_AT") VALUES (s.COL_1, s.COL_2, s."_SDC_DELETED_AT")',
+            merge_sql,
+        )
 
     def test_create_merge_sql_with_delete_and_no_update_columns(self):
         merge_sql = csv.create_merge_sql(
@@ -320,7 +329,6 @@ class TestCsv(unittest.TestCase):
             [{'name': '"ID"', 'trans': ''}, {'name': '"_SDC_DELETED_AT"', 'trans': ''}],
             's."ID" = t."ID"',
             update_columns=[],
-            delete_in_merge=True,
         )
 
         self.assertEqual(

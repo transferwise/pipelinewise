@@ -113,7 +113,7 @@ def test_other_sources_do_not_reuse_mysql_key_membership_policy():
     assert sync.effective_key_properties() == EXTENDED_KEYS
 
 
-def test_delete_in_merge_joins_on_typed_members_of_retained_key():
+def test_merge_deletes_use_typed_members_of_retained_key_without_cleanup(tmp_path):
     properties = {
         '_sdc_deleted_at': {'type': ['null', 'string']},
         'order id': decimal_schema(29, 9),
@@ -121,19 +121,26 @@ def test_delete_in_merge_joins_on_typed_members_of_retained_key():
         'new_key': {'type': ['integer']},
     }
     sync = key_sync(properties, ['order id', 'payload', 'new_key'], retained_types={'PAYLOAD': 'TEXT(134217728)'})
-    sync.connection_config['delete_in_merge'] = True
     sync.discover_table_format = Mock(return_value='native')
     sync._get_current_pks = Mock(return_value={'ORDER ID', 'PAYLOAD'})
     sync.update_columns = Mock()
     sync.query = Mock()
     sync.open_connection = MagicMock()
+    sync.put_to_stage = Mock(return_value='rows.csv')
+    sync.delete_from_stage = Mock()
+    sync.delete_rows = Mock()
     cursor = sync.open_connection.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
     cursor.fetchall.return_value = [{'number of rows deleted': 1}]
 
     sync.sync_table()
-    sync.load_file('rows.csv', 1, 100)
+    record = {'order id': '1.5', 'payload': '00ff', '_sdc_deleted_at': ''}
+    target_snowflake.load_stream_batch(
+        'public-items', {sync.record_primary_key_string(record): record}, {'public-items': 1},
+        sync, no_compression=True, temp_dir=str(tmp_path),
+    )
 
     cursor.execute.assert_called_once()
+    sync.delete_rows.assert_not_called()
     sql = cursor.execute.call_args.args[0]
     assert 'CAST(($2) AS NUMERIC(29,9)) "ORDER ID", CAST(($3) AS TEXT(134217728)) "PAYLOAD"' in sql
     assert 'ON s."ORDER ID" = t."ORDER ID" AND s."PAYLOAD" = t."PAYLOAD" WHEN MATCHED' in sql

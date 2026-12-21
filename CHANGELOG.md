@@ -1,8 +1,7 @@
 0.104.0 (2026-12-21)
 --------------------
 
-- Opt in to applying Singer upserts and source deletes in one `MERGE` per staged file with `delete_in_merge: true`. This applies to keyed native and managed Iceberg v3 Snowflake tables. Keyless loads, FastSync, and the default delete behavior are unchanged.
-- Reconcile historical delete markers before enabling `delete_in_merge`. The optimized load does not sweep markers for keys absent from the staged file. See [Snowflake delete handling](docs/connectors/targets/snowflake.rst#snowflake-delete-in-merge).
+- Apply Singer upserts and source deletes in one `MERGE` per staged file for keyed native and managed Iceberg v3 Snowflake tables. Keyed loads no longer sweep historical delete markers. Keyless loads and FastSync are unchanged. See [Snowflake delete handling](docs/connectors/targets/snowflake.rst#snowflake-delete-handling).
 
 0.103.6 (2026-12-11)
 --------------------

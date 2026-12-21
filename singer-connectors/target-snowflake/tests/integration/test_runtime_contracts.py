@@ -188,7 +188,6 @@ def test_keyed_merge_applies_tombstones_and_preserves_patch_replay(
     ], extra_properties=extra, key_properties=keys)
     capsys.readouterr()
 
-    config['delete_in_merge'] = True
     schema = schema_message(amount_schema, keys, extra_properties=extra)
     schema['schema']['x-pipelinewise-record-update-mode'] = 'PATCH'
     records = [
@@ -244,43 +243,51 @@ def test_keyed_merge_applies_tombstones_and_preserves_patch_replay(
     assert database.query(rows_query) == expected
 
 
-def test_legacy_marker_cleanup_waits_for_nonempty_stream(snowflake_decimal_target, tmp_path, monkeypatch, capsys):
+def test_keyless_copy_cleans_delete_markers_only_on_nonempty_load(
+    snowflake_decimal_target, tmp_path, monkeypatch, capsys,
+):
     config, database = snowflake_decimal_target
-    amount_schema = {'type': ['null', 'integer']}
-    extra = {'label': {'type': ['null', 'string']}}
-    load(config, amount_schema, [
-        {'id': 1, 'amount': 10, 'label': 'outside the batch'},
-        {'id': 2, 'amount': 20, 'label': 'restore with this label'},
-    ], extra_properties=extra)
+    config['primary_key_required'] = False
+    amount_schema = {'type': ['integer']}
+    load(config, amount_schema, [{'id': 1, 'amount': 10}], key_properties=())
     capsys.readouterr()
 
-    table = f'"{config["default_target_schema"]}"."ITEMS"'
-    # Seed markers as if an earlier load committed before its separate DELETE.
-    database.query(
-        f'UPDATE {table} SET "_SDC_DELETED_AT" = %(deleted_at)s WHERE "ID" IN (1, 2)',
-        {'deleted_at': DELETED_AT},
-    )
-    rows_query = f'SELECT "ID", "AMOUNT", "LABEL", "_SDC_DELETED_AT" FROM {table} ORDER BY "ID"'
-    schema = schema_message(amount_schema, extra_properties=extra)
-    schema['schema']['x-pipelinewise-record-update-mode'] = 'PATCH'
-    idle_state = {'bookmarks': {'public-items': {'offset': 2}}}
-    run_cli(config, [schema, {'type': 'STATE', 'value': idle_state}], tmp_path, monkeypatch)
-    assert [json.loads(line) for line in capsys.readouterr().out.splitlines()] == [idle_state]
-    assert database.query(rows_query) == [
-        {'ID': 1, 'AMOUNT': 10, 'LABEL': 'outside the batch', '_SDC_DELETED_AT': DELETED_AT},
-        {'ID': 2, 'AMOUNT': 20, 'LABEL': 'restore with this label', '_SDC_DELETED_AT': DELETED_AT},
-    ]
+    schema = schema_message(amount_schema, keys=())
+    idle_state = {'bookmarks': {'public-items': {'offset': 1}}}
 
-    resumed_state = {'bookmarks': {'public-items': {'offset': 3}}}
+    def reject_idle_load_or_cleanup(*args, **kwargs):
+        pytest.fail('SCHEMA and STATE alone must not load or delete rows')
+
+    with monkeypatch.context() as idle:
+        idle.setattr(target_snowflake.DbSync, 'load_file', reject_idle_load_or_cleanup)
+        idle.setattr(target_snowflake.DbSync, 'delete_rows', reject_idle_load_or_cleanup)
+        run_cli(config, [schema, {'type': 'STATE', 'value': idle_state}], tmp_path, idle)
+    assert [json.loads(line) for line in capsys.readouterr().out.splitlines()] == [idle_state]
+
+    table = f'"{config["default_target_schema"]}"."ITEMS"'
+    rows_query = (
+        f'SELECT "ID", "AMOUNT", "_SDC_DELETED_AT" IS NOT NULL AS "IS_DELETED" FROM {table} ORDER BY "AMOUNT"'
+    )
+    rows_before_delete = []
+    real_delete_rows = target_snowflake.DbSync.delete_rows
+
+    def observe_rows_before_delete(db_sync, stream):
+        rows_before_delete.append(database.query(rows_query))
+        return real_delete_rows(db_sync, stream)
+
+    monkeypatch.setattr(target_snowflake.DbSync, 'delete_rows', observe_rows_before_delete)
+    state = {'bookmarks': {'public-items': {'offset': 3}}}
     run_cli(config, [
         schema,
-        {'type': 'RECORD', 'stream': 'public-items', 'record': {'id': 2, 'amount': 21}},
-        {'type': 'STATE', 'value': resumed_state},
+        {'type': 'RECORD', 'stream': 'public-items', 'record': {'id': 1, 'amount': 11}},
+        {'type': 'RECORD', 'stream': 'public-items', 'record': {'id': 1, 'amount': 12, '_sdc_deleted_at': DELETED_AT}},
+        {'type': 'STATE', 'value': state},
     ], tmp_path, monkeypatch)
-    assert [json.loads(line) for line in capsys.readouterr().out.splitlines()] == [resumed_state]
-    assert database.query(rows_query) == [
-        {'ID': 2, 'AMOUNT': 21, 'LABEL': 'restore with this label', '_SDC_DELETED_AT': None},
-    ]
+    assert [json.loads(line) for line in capsys.readouterr().out.splitlines()] == [state]
+    live_rows = [{'ID': 1, 'AMOUNT': 10, 'IS_DELETED': False}, {'ID': 1, 'AMOUNT': 11, 'IS_DELETED': False}]
+    assert rows_before_delete == [[*live_rows, {'ID': 1, 'AMOUNT': 12, 'IS_DELETED': True}]]
+    # Without a declared key, the marker deletes only the copied row, even though both live rows share its ID.
+    assert database.query(rows_query) == live_rows
 
 
 def test_polymorphic_and_untyped_source_fields_load_after_flattening(snowflake_decimal_target):

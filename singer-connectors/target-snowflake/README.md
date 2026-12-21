@@ -193,7 +193,6 @@ Full list of options in `config.json`:
 | client_side_encryption_master_key   | String  |            | (Default: None) When this is defined, Client-Side Encryption is enabled. The data in S3 will be encrypted, No third parties, including Amazon AWS and any ISPs, can see data in the clear. Snowflake COPY command will decrypt the data once it's in Snowflake. The master key must be 256-bit length and must be encoded as base64 string. |
 | data_flattening_max_level           | Integer |            | (Default: 0) Object type RECORD items from taps can be loaded into VARIANT columns as JSON (default) or we can flatten the schema by creating columns automatically.<br><br>When value is 0 (default) then flattening functionality is turned off. |
 | primary_key_required                | Boolean |            | (Default: True) Log based and Incremental replications on tables with no Primary Key cause duplicates when merging UPDATE events. When set to true, stop loading data if no Primary Key is defined. |
-| delete_in_merge                     | Boolean |            | (Default: False) Apply upserts and source deletes in one MERGE per staged file for keyed Singer streams. Reconcile historical markers before enabling. See [Delete handling](#delete-handling). |
 | validate_records                    | Boolean |            | (Default: False) Validate every single record message to the corresponding JSON schema. This option is disabled by default and invalid RECORD messages will fail only at load time by Snowflake. Enabling this option will detect invalid records earlier but could cause performance degradation. |
 | temp_dir                            | String  |            | (Default: platform-dependent) Directory of temporary files with RECORD messages. |
 | no_compression                      | Boolean |            | (Default: False) Generate uncompressed files when loading to Snowflake. Normally, by default GZIP compressed files are generated. |
@@ -208,21 +207,15 @@ Metadata columns are always added automatically. `_SDC_EXTRACTED_AT` and
 `_SDC_BATCHED_AT` describe ingestion, and `_SDC_DELETED_AT` carries source-delete
 events.
 
-By default, a nonempty stream load sweeps the table for non-null `_SDC_DELETED_AT`
-markers before acknowledging state. A stream with no records does not trigger
-cleanup. Source deletes must be emitted by the tap; key-based incremental
-replication cannot discover them.
+A keyed Singer stream uses one `MERGE` per staged file on native and managed
+Iceberg v3 tables. It upserts live records and removes matching rows for
+source deletes. An unmatched delete record does not insert a row. The
+`MERGE` does not sweep historical delete markers.
 
-With `delete_in_merge: true` in the standalone target JSON, keyed Singer loads
-delete matching rows in the same `MERGE` that upserts live rows. An unmatched
-delete record does not insert a row. This works for native and managed Iceberg
-v3 tables. Keyless `COPY` loads still run the separate cleanup.
-
-Before enabling, replay pending records under the default mode and verify that
-no historical markers remain in any affected keyed table. The optimized path
-does not sweep keys absent from the staged file. See the [rollout guide][delete-rollout].
-
-[delete-rollout]: ../../docs/connectors/targets/snowflake.rst#snowflake-delete-in-merge
+Keyless streams append with `COPY INTO` and run a separate delete for non-null
+`_SDC_DELETED_AT` markers after a nonempty load. The target applies deletes
+before acknowledging state. The tap must emit source-delete events;
+key-based incremental replication cannot discover them.
 
 ### To run tests:
 
