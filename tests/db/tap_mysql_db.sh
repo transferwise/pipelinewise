@@ -36,19 +36,25 @@ mysql --protocol TCP \
 
 echo "SET UP MYSQL REPLICA SERVER FOR REPLICATION"
 
-# The replica has no Compose healthcheck, so wait briefly for it to accept TCP
+# The replica has no Compose healthcheck, so wait for it to accept TCP
 # connections when database seeding starts immediately on container boot.
-for _attempt in $(seq 1 30); do
+REPLICA_READY=0
+for _attempt in $(seq 1 60); do
     if mysql --protocol TCP --disable-ssl \
         --host "${TAP_MYSQL_REPLICA_HOST}" \
         --port "${TAP_MYSQL_REPLICA_PORT}" \
         --user root \
         --password="${TAP_MYSQL_REPLICA_ROOT_PASSWORD}" \
         -e "SELECT 1" >/dev/null 2>&1; then
+        REPLICA_READY=1
         break
     fi
     sleep 1
 done
+if [ "${REPLICA_READY}" != "1" ]; then
+    echo "ERROR: MariaDB replica ${TAP_MYSQL_REPLICA_HOST}:${TAP_MYSQL_REPLICA_PORT} did not accept TCP connections within 60s." >&2
+    exit 1
+fi
 
 # Admin connections to the disposable replica are plaintext because it has no
 # TLS configuration; its replication link to the primary still uses TLS.

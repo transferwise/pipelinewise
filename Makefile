@@ -9,6 +9,7 @@ ifndef PIPELINEWISE_HOME
 PIPELINEWISE_HOME = $(shell pwd)
 endif
 VENV_DIR = ${PIPELINEWISE_HOME}/.virtualenvs
+SINGER_PYTHON_LOCK_DIR = $(VENV_DIR)/.singer-python-install.lock
 
 start_time:=$(shell date +%s)
 
@@ -63,6 +64,20 @@ define install_connectors
     $(call make_connector,$1,singer-connectors/$1/)
 endef
 
+# Serialize editable installs of the shared singer-connectors/singer-python
+# checkout so parallel `make -j` connector builds and entrypoint batches do not
+# race on setuptools' in-place *.egg-info metadata.
+define install_singer_python
+	( \
+		mkdir -p "$(VENV_DIR)" || exit 1; \
+		while ! mkdir "$(SINGER_PYTHON_LOCK_DIR)" 2>/dev/null; do sleep 0.2; done; \
+		trap 'rmdir "$(SINGER_PYTHON_LOCK_DIR)" 2>/dev/null || true' EXIT; \
+		trap 'exit 130' INT; \
+		trap 'exit 143' TERM; \
+		$(VENV_DIR)/$(1)/bin/python3 -m pip install --use-pep517 --upgrade -e singer-connectors/singer-python; \
+	)
+endef
+
 define make_connector
 	echo -e -n "$(RED)";
 	echo "  | WARNING. The license of some connectors are different than the default PipelineWise license.";
@@ -94,7 +109,8 @@ define make_connector
 	@test ! -s $(2)setup.py ||\
 		(echo "Installing the package..."\
 		&& echo -e "$(YELLOW)"\
-		&& $(VENV_DIR)/$(1)/bin/python3 -m pip install --use-pep517 --upgrade -e singer-connectors/singer-python -e $(2)\
+		&& $(call install_singer_python,$(1))\
+		&& $(VENV_DIR)/$(1)/bin/python3 -m pip install --use-pep517 --upgrade -e $(2)\
 		&& echo -e "$(RESET_COLOR)"\
 		&& echo -n "Package installation completed..."\
 		&& echo -e "$(OK_MSG)")
@@ -115,7 +131,8 @@ define make_pipelinewise
 	@echo -e -n "$(YELLOW)"
 	@echo "Installing the package..."
 	@echo -e "$(YELLOW)"
-	@$(VENV_DIR)/$(1)/bin/python3 -m pip install --use-pep517 --upgrade -e singer-connectors/singer-python -e $(2)$(PIP_ARGS)
+	@$(call install_singer_python,$(1))
+	@$(VENV_DIR)/$(1)/bin/python3 -m pip install --use-pep517 --upgrade -e $(2)$(PIP_ARGS)
 	@echo -e "$(RESET_COLOR)"
 	@echo -n "Package installation completed..."
 	@echo -e "$(OK_MSG)"

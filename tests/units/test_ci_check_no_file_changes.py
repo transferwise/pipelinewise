@@ -1,5 +1,6 @@
 import ast
 import os
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -576,6 +577,7 @@ def test_snowflake_e2e_matrix_contract():
             'tests/integration/test_decimals.py::test_numeric_array_json_text_loads_like_parse_json_without_versioning',
             'tests/integration/test_decimals.py::test_decimal_precision_reversal_in_one_process_refreshes_startup_cache',
             'tests/integration/test_decimals.py::test_bounded_nan_retains_rows_in_copy_and_merge',
+            'tests/integration/test_decimals.py::test_decimal_key_change_retains_existing_type_and_adds_other_columns',
             'tests/integration/test_runtime_contracts.py::test_rejects_table_format_change_without_altering_rows',
             'tests/integration/test_runtime_contracts.py::test_cli_loads_utf8_and_acknowledges_committed_state',
             'tests/integration/test_runtime_contracts.py::test_rejects_managed_v2_before_schema_changes',
@@ -597,7 +599,6 @@ def test_snowflake_e2e_matrix_contract():
             'tests/integration/test_runtime_contracts.py::test_failed_copy_or_merge_does_not_acknowledge_state',
             'tests/integration/test_decimals.py::test_postgres_bounded_numeric_key_keeps_nan_and_canonical_identity',
             'tests/integration/test_decimals.py::test_decimal_primary_keys_coalesce_equal_numeric_values',
-            'tests/integration/test_decimals.py::test_decimal_key_change_retains_existing_type_and_adds_other_columns',
             'tests/integration/test_runtime_contracts.py::test_rejects_managed_text_variant_changes_without_versioning',
             'tests/integration/test_runtime_contracts.py::test_rejects_managed_merge_on_read_before_schema_changes',
         ),
@@ -677,21 +678,32 @@ def test_snowflake_e2e_matrix_contract():
         assert 'PipelineWise container stopped with status' in readiness_step['run']
         assert 'exit 1' in readiness_step['run']
 
-    buildx_steps = [
-        step
-        for configured_job in jobs.values()
-        for step in configured_job['steps']
-        if step.get('uses') == 'docker/setup-buildx-action@v4'
-    ]
-    assert len(buildx_steps) == 2
-    for buildx_step in buildx_steps:
-        assert buildx_step['with']['buildkitd-flags'] == (
-            '--allow-insecure-entitlement network.host'
-        )
+    for configured_job in jobs.values():
+        buildx_steps = [
+            step
+            for step in configured_job['steps']
+            if step.get('uses', '').startswith('docker/setup-buildx-action@')
+        ]
+        bake_steps = [
+            step
+            for step in configured_job['steps']
+            if step.get('uses', '').startswith('docker/bake-action@')
+        ]
+        assert buildx_steps, configured_job
+        assert bake_steps, configured_job
+        for buildx_step in buildx_steps:
+            assert '--allow-insecure-entitlement network.host' in (
+                buildx_step['with']['buildkitd-flags']
+            )
+        for bake_step in bake_steps:
+            assert bake_step['with']['allow'] == 'network.host'
+            assert bake_step['with']['load'] is True
 
-    readme_text = E2E_README.read_text(encoding='utf-8')
-    for selector in (*configured_selectors, *selected_connector_tests):
-        assert readme_text.count(selector) == 1, selector
+    expected_readme_recipes = _expected_e2e_recipes_from_workflow(jobs, shards)
+    actual_readme_recipes = _parse_readme_e2e_recipes(
+        E2E_README.read_text(encoding='utf-8')
+    )
+    assert actual_readme_recipes == expected_readme_recipes
 
     dual_mysql_selectors = (
         'tests/end_to_end/test_numeric_replication.py::test_mysql_extended_types_snowflake',
@@ -705,6 +717,57 @@ def test_snowflake_e2e_matrix_contract():
             if selector in selectors
         )
         assert {'mariadb', 'mysql8'}.issubset(owner_services), (selector, owner_services)
+
+
+def _expected_e2e_recipes_from_workflow(jobs, shards):
+    """Build ordered (runner, selectors) recipes matching e2e_tests_01 through e2e_tests_25."""
+    e2e_01_step = next(
+        step
+        for step in jobs['e2e_tests_01']['steps']
+        if step.get('name') == 'Run target postgres and data-diff end-to-end tests'
+    )
+    e2e_01_tokens = shlex.split(e2e_01_step['run'].replace('\\\n', ' '))
+    pytest_index = e2e_01_tokens.index('pytest')
+    e2e_01_selectors = tuple(
+        token
+        for token in e2e_01_tokens[pytest_index + 1:]
+        if token.startswith('tests/')
+    )
+    recipes = [('run_e2e', e2e_01_selectors)]
+    for shard in sorted(shards, key=lambda item: item['check_name']):
+        connector_paths = tuple(shard.get('connector_test_paths', '').split())
+        test_paths = tuple(shard.get('test_paths', '').split())
+        if connector_paths:
+            recipes.append(('run_sf_decimal', connector_paths))
+        else:
+            recipes.append(('run_e2e', test_paths))
+    return recipes
+
+
+def _parse_readme_e2e_recipes(readme_text):
+    """Parse the Shard recipes bash block into ordered (runner, selectors) tuples."""
+    in_shard_block = False
+    current_lines = []
+    recipes = []
+    for raw_line in readme_text.splitlines():
+        stripped = raw_line.strip()
+        if not in_shard_block:
+            if stripped == '```bash':
+                in_shard_block = True
+            continue
+        if stripped == '```':
+            break
+        if not stripped or stripped.startswith(('run_e2e()', 'run_sf_decimal()')):
+            continue
+        if stripped.endswith('\\'):
+            current_lines.append(stripped[:-1].strip())
+            continue
+        current_lines.append(stripped)
+        tokens = shlex.split(' '.join(current_lines))
+        current_lines = []
+        recipes.append((tokens[0], tuple(tokens[1:])))
+    assert not current_lines
+    return recipes
 
 
 @pytest.mark.parametrize(
@@ -822,6 +885,49 @@ def test_ci_setup_rejects_unknown_service_token():
 
     assert result.returncode == 2
     assert 'Unknown E2E service token: bogus' in result.stderr
+
+
+def test_ci_setup_prepare_bake_writes_github_outputs(tmp_path):
+    """--prepare-bake writes the bake definition and GitHub Action outputs for docker/bake-action."""
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    fake_docker = bin_dir / 'docker'
+    fake_docker.write_text('#!/usr/bin/env bash\necho \'{"target":{}}\'\n', encoding='utf-8')
+    fake_docker.chmod(0o755)
+    bake_file = tmp_path / 'e2e-bake.json'
+    github_output = tmp_path / 'github-output.txt'
+    env = os.environ.copy()
+    env['PATH'] = f'{bin_dir}:{env.get("PATH", "")}'
+
+    result = subprocess.run(
+        [
+            'bash',
+            str(CI_SETUP),
+            '--services',
+            'pg',
+            '--write-build-cache',
+            '--prepare-bake',
+            str(bake_file),
+            '--github-output',
+            str(github_output),
+        ],
+        cwd=REPOSITORY_ROOT,
+        env=env,
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert bake_file.read_text(encoding='utf-8').strip() == '{"target":{}}'
+    output_text = github_output.read_text(encoding='utf-8')
+    assert 'pipelinewise\npipelinewise-postgres-source\n' in output_text
+    assert 'pipelinewise.cache-from=type=gha,scope=e2e-img-pipelinewise' in output_text
+    assert 'pipelinewise.cache-to=type=gha,mode=max,scope=e2e-img-pipelinewise' in output_text
+    assert (
+        'pipelinewise-postgres-source.cache-to=type=gha,mode=max,'
+        'scope=e2e-img-pipelinewise-postgres-source'
+    ) in output_text
 
 
 def test_required_e2e_status_contract():

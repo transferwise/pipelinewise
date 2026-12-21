@@ -24,6 +24,21 @@ trap 'rm -f "${PGPASSFILE}"' EXIT
 echo "${TARGET_POSTGRES_HOST}:${TARGET_POSTGRES_PORT}:${TARGET_POSTGRES_DB}:${TARGET_POSTGRES_USER}:${TARGET_POSTGRES_PASSWORD}" > "${PGPASSFILE}"
 chmod 0600 "${PGPASSFILE}"
 
+# Wait for TCP readiness before psql: Compose's socket-only pg_isready healthcheck
+# can pass during first-boot init before PostgreSQL accepts TCP connections.
+PG_READY=0
+for _attempt in $(seq 1 60); do
+    if pg_isready -h "${TARGET_POSTGRES_HOST}" -p "${TARGET_POSTGRES_PORT}" -U "${TARGET_POSTGRES_USER}" -d "${TARGET_POSTGRES_DB}" >/dev/null 2>&1; then
+        PG_READY=1
+        break
+    fi
+    sleep 1
+done
+if [ "${PG_READY}" != "1" ]; then
+    echo "ERROR: PostgreSQL target ${TARGET_POSTGRES_HOST}:${TARGET_POSTGRES_PORT} did not accept TCP connections within 60s." >&2
+    exit 1
+fi
+
 # Build the test Databases
 TEST_DB_SQL=${PWD}/target_postgres_data.sql
 psql -U ${TARGET_POSTGRES_USER} -h ${TARGET_POSTGRES_HOST} -f ${TEST_DB_SQL} -d ${TARGET_POSTGRES_DB}

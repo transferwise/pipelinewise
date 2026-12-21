@@ -31,6 +31,7 @@ run_sf_decimal \
   tests/integration/test_decimals.py::test_numeric_array_json_text_loads_like_parse_json_without_versioning \
   tests/integration/test_decimals.py::test_decimal_precision_reversal_in_one_process_refreshes_startup_cache \
   tests/integration/test_decimals.py::test_bounded_nan_retains_rows_in_copy_and_merge \
+  tests/integration/test_decimals.py::test_decimal_key_change_retains_existing_type_and_adds_other_columns \
   tests/integration/test_runtime_contracts.py::test_rejects_table_format_change_without_altering_rows \
   tests/integration/test_runtime_contracts.py::test_cli_loads_utf8_and_acknowledges_committed_state \
   tests/integration/test_runtime_contracts.py::test_rejects_managed_v2_before_schema_changes
@@ -52,7 +53,6 @@ run_sf_decimal \
   tests/integration/test_runtime_contracts.py::test_failed_copy_or_merge_does_not_acknowledge_state \
   tests/integration/test_decimals.py::test_postgres_bounded_numeric_key_keeps_nan_and_canonical_identity \
   tests/integration/test_decimals.py::test_decimal_primary_keys_coalesce_equal_numeric_values \
-  tests/integration/test_decimals.py::test_decimal_key_change_retains_existing_type_and_adds_other_columns \
   tests/integration/test_runtime_contracts.py::test_rejects_managed_text_variant_changes_without_versioning \
   tests/integration/test_runtime_contracts.py::test_rejects_managed_merge_on_read_before_schema_changes
 

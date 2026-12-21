@@ -32,7 +32,59 @@ ALL_CONNECTORS=(
 DB_SEED_PIDS=()
 DB_SEED_NAMES=()
 DB_SEED_LOGS=()
+SELECTED_DBS=()
 INSTALL_PIDS=()
+
+print_db_seed_logs() {
+  local index
+  local db
+  local log_file
+
+  for index in "${!DB_SEED_LOGS[@]}"; do
+    db=${DB_SEED_NAMES[$index]}
+    log_file=${DB_SEED_LOGS[$index]}
+    [ -f "$log_file" ] || continue
+    echo
+    echo "----- ${db} test database seed log -----"
+    sed "s/^/[db:${db}] /" "$log_file"
+  done
+}
+
+write_combined_pgpass() {
+  local db
+  local entries=()
+
+  for db in "${SELECTED_DBS[@]}"; do
+    case "$db" in
+      postgres)
+        entries+=("${TAP_POSTGRES_HOST}:${TAP_POSTGRES_PORT}:${TAP_POSTGRES_DB}:${TAP_POSTGRES_USER}:${TAP_POSTGRES_PASSWORD}")
+        ;;
+      yugabyte)
+        entries+=("${TAP_YUGABYTE_HOST}:${TAP_YUGABYTE_PORT}:*:${TAP_YUGABYTE_SUPERUSER}:${TAP_YUGABYTE_SUPERUSER_PASSWORD}")
+        entries+=("${TAP_YUGABYTE_HOST}:${TAP_YUGABYTE_PORT}:${TAP_YUGABYTE_DB}:${TAP_YUGABYTE_USER}:${TAP_YUGABYTE_PASSWORD}")
+        ;;
+      target-postgres)
+        entries+=("${TARGET_POSTGRES_HOST}:${TARGET_POSTGRES_PORT}:${TARGET_POSTGRES_DB}:${TARGET_POSTGRES_USER}:${TARGET_POSTGRES_PASSWORD}")
+        ;;
+    esac
+  done
+
+  if (( ${#entries[@]} > 0 )); then
+    printf '%s\n' "${entries[@]}" > ~/.pgpass
+    chmod 0600 ~/.pgpass
+  fi
+}
+
+has_selected_db() {
+  local needle=$1
+  local db
+  for db in "${SELECTED_DBS[@]}"; do
+    if [ "$db" = "$needle" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
 
 stop_background_jobs() {
   local pid
@@ -74,20 +126,20 @@ run_db_seed_script() {
 
 start_db_seeds() {
   local spec=${PIPELINEWISE_DEV_DBS:-all}
-  local -a selected_dbs=()
   local db
   local log_file
 
+  SELECTED_DBS=()
   if [ "$spec" = "none" ] || [ -z "$spec" ]; then
     return 0
   elif [ "$spec" = "all" ]; then
-    selected_dbs=("${ALL_DBS[@]}")
+    SELECTED_DBS=("${ALL_DBS[@]}")
   else
-    IFS=',' read -r -a selected_dbs <<< "$spec"
+    IFS=',' read -r -a SELECTED_DBS <<< "$spec"
   fi
 
   mkdir -p "$DB_SEED_LOG_DIR"
-  for db in "${selected_dbs[@]}"; do
+  for db in "${SELECTED_DBS[@]}"; do
     [ -n "$db" ] || continue
     log_file=${DB_SEED_LOG_DIR}/${db}.log
     DB_SEED_NAMES+=("$db")
@@ -113,13 +165,7 @@ wait_for_db_seeds() {
     fi
   done
 
-  for index in "${!DB_SEED_LOGS[@]}"; do
-    db=${DB_SEED_NAMES[$index]}
-    echo
-    echo "----- ${db} test database seed log -----"
-    sed "s/^/[db:${db}] /" "${DB_SEED_LOGS[$index]}"
-  done
-
+  print_db_seed_logs
   DB_SEED_PIDS=()
   return "$failed"
 }
@@ -171,6 +217,13 @@ install_component_batch() {
 trap 'stop_background_jobs; exit 130' INT
 trap 'stop_background_jobs; exit 143' TERM
 
+# In CI, the bind-mounted pip cache directory is created by the non-root runner
+# user; align ownership with root before the first pip call so pip enables its
+# cache instead of disabling it on UID mismatch.
+if [ "${PIPELINEWISE_CI_PIP_CACHE:-0}" = "1" ] && [ -d /root/.cache/pip ]; then
+  chown -R 0:0 /root/.cache/pip
+fi
+
 # Seed selected test databases concurrently with PipelineWise installation.
 start_db_seeds
 
@@ -180,6 +233,7 @@ if ! make pipelinewise -e pw_acceptlicenses=y; then
     echo
     echo "ERROR: Docker container not started. Failed to install PipelineWise."
     stop_background_jobs
+    print_db_seed_logs
     exit 1
 fi
 
@@ -207,6 +261,7 @@ for ((batch_start = 0; batch_start < component_count; batch_start += CONNECTOR_I
     echo
     echo "ERROR: Docker container not started. Failed to install one or more PipelineWise components."
     stop_background_jobs
+    print_db_seed_logs
     exit 1
   fi
 done
@@ -217,10 +272,12 @@ if ! wait_for_db_seeds; then
     exit 1
 fi
 
+write_combined_pgpass
+
 trap - INT TERM
 
 # Ensure cached pip wheels written as root remain readable by CI cache steps.
-if [ -d /root/.cache/pip ]; then
+if [ "${PIPELINEWISE_CI_PIP_CACHE:-0}" = "1" ] && [ -d /root/.cache/pip ]; then
   chmod -R a+rX /root/.cache/pip 2>/dev/null || true
 fi
 
@@ -235,13 +292,27 @@ echo "PipelineWise Dev environment is ready in Docker container(s)."
 echo
 echo "Running containers:"
 echo "   - PipelineWise CLI and connectors"
-echo "   - PostgreSQL server with test database  (From host: localhost:${TAP_POSTGRES_PORT_ON_HOST} - From CLI: ${TAP_POSTGRES_HOST}:${TAP_POSTGRES_PORT})"
-echo "   - YugabyteDB server with test database  (From host: localhost:${TAP_YUGABYTE_PORT_ON_HOST} - From CLI: ${TAP_YUGABYTE_HOST}:${TAP_YUGABYTE_PORT})"
-echo "   - MariaDB server with test database     (From host: localhost:${TAP_MYSQL_PORT_ON_HOST} - From CLI: ${TAP_MYSQL_HOST}:${TAP_MYSQL_PORT})"
-echo "   - MySQL server with test database       (From host: localhost:${TAP_ORACLE_MYSQL_PORT_ON_HOST} - From CLI: ${TAP_ORACLE_MYSQL_HOST}:${TAP_ORACLE_MYSQL_PORT})"
-echo "   - MongoDB replicaSet server with test database (From host: localhost:${TAP_MONGODB_PORT_ON_HOST} - From CLI: ${TAP_MONGODB_HOST}:${TAP_MONGODB_PORT})"
-echo "   - PostgreSQL server with empty database (From host: localhost:${TARGET_POSTGRES_PORT_ON_HOST} - From CLI: ${TARGET_POSTGRES_HOST}:${TARGET_POSTGRES_PORT})"
-echo "   - PipelineWise backend PostgreSQL database (From host: localhost:${PIPELINEWISE_BACKEND_PORT_ON_HOST} - From CLI: ${PIPELINEWISE_BACKEND_HOST}:${PIPELINEWISE_BACKEND_PORT})"
+if has_selected_db postgres; then
+  echo "   - PostgreSQL server with test database  (From host: localhost:${TAP_POSTGRES_PORT_ON_HOST} - From CLI: ${TAP_POSTGRES_HOST}:${TAP_POSTGRES_PORT})"
+fi
+if has_selected_db yugabyte; then
+  echo "   - YugabyteDB server with test database  (From host: localhost:${TAP_YUGABYTE_PORT_ON_HOST} - From CLI: ${TAP_YUGABYTE_HOST}:${TAP_YUGABYTE_PORT})"
+fi
+if has_selected_db mysql; then
+  echo "   - MariaDB server with test database     (From host: localhost:${TAP_MYSQL_PORT_ON_HOST} - From CLI: ${TAP_MYSQL_HOST}:${TAP_MYSQL_PORT})"
+fi
+if has_selected_db oracle-mysql; then
+  echo "   - MySQL server with test database       (From host: localhost:${TAP_ORACLE_MYSQL_PORT_ON_HOST} - From CLI: ${TAP_ORACLE_MYSQL_HOST}:${TAP_ORACLE_MYSQL_PORT})"
+fi
+if has_selected_db mongodb; then
+  echo "   - MongoDB replicaSet server with test database (From host: localhost:${TAP_MONGODB_PORT_ON_HOST} - From CLI: ${TAP_MONGODB_HOST}:${TAP_MONGODB_PORT})"
+fi
+if has_selected_db target-postgres; then
+  echo "   - PostgreSQL server with empty database (From host: localhost:${TARGET_POSTGRES_PORT_ON_HOST} - From CLI: ${TARGET_POSTGRES_HOST}:${TARGET_POSTGRES_PORT})"
+fi
+if [ "${PIPELINEWISE_DEV_DBS:-all}" = "all" ]; then
+  echo "   - PipelineWise backend PostgreSQL database (From host: localhost:${PIPELINEWISE_BACKEND_PORT_ON_HOST} - From CLI: ${PIPELINEWISE_BACKEND_HOST}:${PIPELINEWISE_BACKEND_PORT})"
+fi
 echo "(For database credentials check .env file)"
 echo
 echo

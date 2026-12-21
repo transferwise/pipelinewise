@@ -32,6 +32,21 @@ chmod 0600 "${PGPASSFILE}"
 
 PSQL_SUPER="psql -U ${TAP_YUGABYTE_SUPERUSER} -h ${TAP_YUGABYTE_HOST} -p ${TAP_YUGABYTE_PORT} -d ${TAP_YUGABYTE_SUPERUSER}"
 
+# Wait for YSQL TCP readiness before running DDL: yugabyted status can report
+# Running slightly before YSQL accepts TCP connections on a fresh start.
+YB_READY=0
+for _attempt in $(seq 1 60); do
+    if pg_isready -h "${TAP_YUGABYTE_HOST}" -p "${TAP_YUGABYTE_PORT}" -U "${TAP_YUGABYTE_SUPERUSER}" -d "${TAP_YUGABYTE_SUPERUSER}" >/dev/null 2>&1; then
+        YB_READY=1
+        break
+    fi
+    sleep 1
+done
+if [ "${YB_READY}" != "1" ]; then
+    echo "ERROR: YugabyteDB YSQL ${TAP_YUGABYTE_HOST}:${TAP_YUGABYTE_PORT} did not accept TCP connections within 60s." >&2
+    exit 1
+fi
+
 # CREATE ROLE and CREATE DATABASE have no IF NOT EXISTS in YSQL, so both are guarded
 # to keep this script idempotent across container restarts.
 ${PSQL_SUPER} -v ON_ERROR_STOP=1 <<SQL

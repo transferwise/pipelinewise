@@ -2,13 +2,16 @@
 set -euo pipefail
 
 usage() {
-  echo "Usage: $0 --services <all|none|csv> [--write-build-cache] [--print-plan]" >&2
+  echo "Usage: $0 --services <all|none|csv> [--write-build-cache] [--print-plan] [--prepare-bake <file>] [--github-output <file>] [--skip-build]" >&2
   exit 2
 }
 
 SERVICES_SPEC=""
 WRITE_BUILD_CACHE=0
 PRINT_PLAN=0
+PREPARE_BAKE_FILE=""
+GITHUB_OUTPUT_FILE=""
+SKIP_BUILD=0
 
 while (( $# > 0 )); do
   case "$1" in
@@ -25,6 +28,20 @@ while (( $# > 0 )); do
       PRINT_PLAN=1
       shift
       ;;
+    --prepare-bake)
+      (( $# >= 2 )) || usage
+      PREPARE_BAKE_FILE="$2"
+      shift 2
+      ;;
+    --github-output)
+      (( $# >= 2 )) || usage
+      GITHUB_OUTPUT_FILE="$2"
+      shift 2
+      ;;
+    --skip-build)
+      SKIP_BUILD=1
+      shift
+      ;;
     *)
       usage
       ;;
@@ -32,6 +49,9 @@ while (( $# > 0 )); do
 done
 
 [[ -n "${SERVICES_SPEC}" ]] || usage
+if [[ -n "${PREPARE_BAKE_FILE}" ]] && (( SKIP_BUILD == 1 )); then
+  usage
+fi
 
 contains_item() {
   local needle=$1
@@ -181,17 +201,39 @@ if [[ -n "${PIPELINEWISE_PIP_CACHE_DIR:-}" ]]; then
   COMPOSE_FILES+=(-f dev-project/docker-compose.ci.yml)
 fi
 
-BAKE_ARGS=(--file - --allow network.host --load)
-if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
-  for target in "${BUILD_TARGETS[@]}"; do
-    BAKE_ARGS+=(--set "${target}.cache-from=type=gha,scope=e2e-img-${target}")
-    if (( WRITE_BUILD_CACHE == 1 )); then
-      BAKE_ARGS+=(--set "${target}.cache-to=type=gha,mode=max,scope=e2e-img-${target}")
-    fi
-  done
+BAKE_SETS=()
+for target in "${BUILD_TARGETS[@]}"; do
+  BAKE_SETS+=("${target}.cache-from=type=gha,scope=e2e-img-${target}")
+  if (( WRITE_BUILD_CACHE == 1 )); then
+    BAKE_SETS+=("${target}.cache-to=type=gha,mode=max,scope=e2e-img-${target}")
+  fi
+done
+
+if [[ -n "${PREPARE_BAKE_FILE}" ]]; then
+  mkdir -p "$(dirname "${PREPARE_BAKE_FILE}")"
+  docker compose "${COMPOSE_FILES[@]}" build --print > "${PREPARE_BAKE_FILE}"
+  if [[ -n "${GITHUB_OUTPUT_FILE}" ]]; then
+    {
+      echo "targets<<__PW_BAKE_EOF__"
+      printf '%s\n' "${BUILD_TARGETS[@]}"
+      echo "__PW_BAKE_EOF__"
+      echo "set<<__PW_BAKE_EOF__"
+      printf '%s\n' "${BAKE_SETS[@]}"
+      echo "__PW_BAKE_EOF__"
+    } >> "${GITHUB_OUTPUT_FILE}"
+  fi
+  exit 0
 fi
 
-docker compose "${COMPOSE_FILES[@]}" build --print | docker buildx bake "${BAKE_ARGS[@]}" "${BUILD_TARGETS[@]}"
+if (( SKIP_BUILD == 0 )); then
+  BAKE_ARGS=(--file - --allow network.host --load)
+  if [[ "${GITHUB_ACTIONS:-}" == "true" && -n "${ACTIONS_RUNTIME_TOKEN:-}" ]]; then
+    for bake_set in "${BAKE_SETS[@]}"; do
+      BAKE_ARGS+=(--set "${bake_set}")
+    done
+  fi
+  docker compose "${COMPOSE_FILES[@]}" build --print | docker buildx bake "${BAKE_ARGS[@]}" "${BUILD_TARGETS[@]}"
+fi
 
 if (( ${#DB_SERVICES[@]} > 0 )); then
   docker compose "${COMPOSE_FILES[@]}" up -d --no-build --wait "${DB_SERVICES[@]}"

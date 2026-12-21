@@ -65,11 +65,31 @@ jobs:
           restore-keys: |
             e2e-pip-py312-
 
-      - name: Setup test containers
+      - name: Prepare E2E image build plan
+        id: bake_plan
         if: steps.check.outcome == 'failure'
         run: |
           cp dev-project/.env.template dev-project/.env
-          PIPELINEWISE_PIP_CACHE_DIR="${RUNNER_TEMP}/pip-cache" bash dev-project/ci_setup.sh --services all --write-build-cache
+          PIPELINEWISE_PIP_CACHE_DIR="${RUNNER_TEMP}/pip-cache" bash dev-project/ci_setup.sh \
+            --services all \
+            --write-build-cache \
+            --prepare-bake "${RUNNER_TEMP}/e2e-bake.json" \
+            --github-output "${GITHUB_OUTPUT}"
+
+      - name: Build E2E test images
+        if: steps.check.outcome == 'failure'
+        uses: docker/bake-action@v7
+        with:
+          files: ${{ runner.temp }}/e2e-bake.json
+          targets: ${{ steps.bake_plan.outputs.targets }}
+          set: ${{ steps.bake_plan.outputs.set }}
+          allow: network.host
+          load: true
+
+      - name: Setup test containers
+        if: steps.check.outcome == 'failure'
+        run: |
+          PIPELINEWISE_PIP_CACHE_DIR="${RUNNER_TEMP}/pip-cache" bash dev-project/ci_setup.sh --services all --skip-build
 
       - name: Wait for test containers to be ready
         timeout-minutes: 10
@@ -133,6 +153,7 @@ jobs:
               tests/integration/test_decimals.py::test_numeric_array_json_text_loads_like_parse_json_without_versioning
               tests/integration/test_decimals.py::test_decimal_precision_reversal_in_one_process_refreshes_startup_cache
               tests/integration/test_decimals.py::test_bounded_nan_retains_rows_in_copy_and_merge
+              tests/integration/test_decimals.py::test_decimal_key_change_retains_existing_type_and_adds_other_columns
               tests/integration/test_runtime_contracts.py::test_rejects_table_format_change_without_altering_rows
               tests/integration/test_runtime_contracts.py::test_cli_loads_utf8_and_acknowledges_committed_state
               tests/integration/test_runtime_contracts.py::test_rejects_managed_v2_before_schema_changes
@@ -160,7 +181,6 @@ jobs:
               tests/integration/test_runtime_contracts.py::test_failed_copy_or_merge_does_not_acknowledge_state
               tests/integration/test_decimals.py::test_postgres_bounded_numeric_key_keeps_nan_and_canonical_identity
               tests/integration/test_decimals.py::test_decimal_primary_keys_coalesce_equal_numeric_values
-              tests/integration/test_decimals.py::test_decimal_key_change_retains_existing_type_and_adds_other_columns
               tests/integration/test_runtime_contracts.py::test_rejects_managed_text_variant_changes_without_versioning
               tests/integration/test_runtime_contracts.py::test_rejects_managed_merge_on_read_before_schema_changes
           - shard: target-publication
@@ -395,13 +415,32 @@ jobs:
           restore-keys: |
             e2e-pip-py312-
 
-      - name: Setup test containers
+      - name: Prepare E2E image build plan
+        id: bake_plan
         if: steps.check.outcome == 'failure' && matrix.test_paths != ''
         run: |
           cp dev-project/.env.template dev-project/.env
+          PIPELINEWISE_PIP_CACHE_DIR="${RUNNER_TEMP}/pip-cache" bash dev-project/ci_setup.sh \
+            --services "${{ matrix.services }}" \
+            --prepare-bake "${RUNNER_TEMP}/e2e-bake.json" \
+            --github-output "${GITHUB_OUTPUT}"
+
+      - name: Build E2E test images
+        if: steps.check.outcome == 'failure' && matrix.test_paths != ''
+        uses: docker/bake-action@v7
+        with:
+          files: ${{ runner.temp }}/e2e-bake.json
+          targets: ${{ steps.bake_plan.outputs.targets }}
+          set: ${{ steps.bake_plan.outputs.set }}
+          allow: network.host
+          load: true
+
+      - name: Setup test containers
+        if: steps.check.outcome == 'failure' && matrix.test_paths != ''
+        run: |
           echo "$TARGET_SNOWFLAKE_PRIVATE_KEY" > dev-project/snowflake.pem
           chmod 600 dev-project/snowflake.pem
-          PIPELINEWISE_PIP_CACHE_DIR="${RUNNER_TEMP}/pip-cache" bash dev-project/ci_setup.sh --services "${{ matrix.services }}"
+          PIPELINEWISE_PIP_CACHE_DIR="${RUNNER_TEMP}/pip-cache" bash dev-project/ci_setup.sh --services "${{ matrix.services }}" --skip-build
 
       - name: Wait for test containers to be ready
         if: steps.check.outcome == 'failure' && matrix.test_paths != ''

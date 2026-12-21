@@ -19,17 +19,7 @@ jobs:
       - name: Checking out repo
         uses: actions/checkout@v7
 
-      - name: Check if python changes are present
-        id: check
-        env:
-          GITHUB_REPO: ${{ github.repository }}
-          GITHUB_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        continue-on-error: true
-        run: ./scripts/ci_check_no_file_changes.sh python
-
       - name: Set up Python 3.12
-        if: steps.check.outcome == 'failure'
         uses: actions/setup-python@v7
         with:
           python-version: '3.12'
@@ -41,7 +31,6 @@ jobs:
             singer-connectors/*/pre_requirements.txt
 
       - name: Check PipelineWise and all connectors are installable
-        if: steps.check.outcome == 'failure'
         run: |
           make pipelinewise_no_test_extras
           make -j4 -Otarget all_connectors

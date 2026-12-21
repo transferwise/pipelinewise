@@ -72,9 +72,13 @@ exact-once coverage.
 ## Credentials and destructive scope
 
 - Snowflake E2E requires a dedicated database/role, `dev-project/snowflake.pem`,
-  `TARGET_SNOWFLAKE_PRIVATE_KEY=/opt/pipelinewise/.ssh/snowflake.pem`,
-  `helpers/env.py` fields, and staging credentials. Teardown drops only unique
-  run schemas; never use production credentials.
+  `TARGET_SNOWFLAKE_PRIVATE_KEY=/opt/pipelinewise/.ssh/snowflake.pem` (except CI
+  connector-only shards `e2e_tests_02`–`04`, which intentionally run directly on
+  the Ubuntu host runner with cached Python 3.12 and
+  `TARGET_SNOWFLAKE_PRIVATE_KEY="$PWD/dev-project/snowflake.pem"` because they
+  use no local database containers), `helpers/env.py` fields, and staging
+  credentials. Teardown drops only unique run schemas; never use production
+  credentials.
 - CI derives `PIPELINEWISE_E2E_NAMESPACE` from run, attempt, and shard. It allows
   only letters, digits, underscores, and hyphens and scopes Snowflake staging,
   archive keys, and tap-S3 fixtures; local runs leave it unset.

@@ -25,10 +25,8 @@ prepare_decimal_venv() {
 run_decimal_pytest() {
     local connector=$1
     shift
-    (
-        cd "singer-connectors/${connector}"
-        venv/bin/python -m pytest -v "$@"
-    )
+    cd "singer-connectors/${connector}"
+    exec venv/bin/python -m pytest -v "$@"
 }
 
 run_postgres_decimal_suite() {
