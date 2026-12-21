@@ -188,9 +188,13 @@ endif
 	@$(foreach var,$(connectors_list), $(call install_connectors,$(var));)
 	$(call print_execute_time,Connectors)
 
-all_connectors:
-	@echo "Installing all connectors..."
-	@$(foreach var,$(ALL_CONNECTORS), $(call install_connectors,$(var));)
+CONNECTOR_TARGETS := $(addprefix .install-connector-,$(ALL_CONNECTORS))
+
+.PHONY: $(CONNECTOR_TARGETS)
+$(CONNECTOR_TARGETS): .install-connector-%:
+	@$(call install_connectors,$*)
+
+all_connectors: $(CONNECTOR_TARGETS)
 	$(call print_execute_time,All connectors)
 
 list_all_connectors:

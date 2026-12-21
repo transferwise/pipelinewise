@@ -2,100 +2,23 @@
 
 set -e
 
-MONGOSH_VERSION=2.2.9
-MONGODB_TOOLS_VERSION=100.18.0
-MONGODB_TOOLS_SHA256=a65b3104c87a6a0b9bf15fb748763af8b58c51c60f770e85c885d96cbb28ddda
-
-# The repo root is bind-mounted here, so downloads go to /tmp to keep the
+# The repo root is bind-mounted here, so scratch logs go to /tmp to keep the
 # developer's working tree clean.
 DOWNLOAD_DIR=/tmp
+DB_SEED_LOG_DIR=${DOWNLOAD_DIR}/pipelinewise-db-seed
+CONNECTOR_INSTALL_LOG_DIR=${DOWNLOAD_DIR}/pipelinewise-connector-install
+CONNECTOR_INSTALL_PARALLELISM=4
 
-# Retry wrapper for transient network and mirror errors. Pass refresh=1 to run
-# apt-get update between attempts.
-retry() {
-  local refresh=$1
-  shift
-  local max_attempts=3
-  local attempt=1
-  while true; do
-    if "$@"; then
-      return 0
-    fi
-    if [ $attempt -ge $max_attempts ]; then
-      echo "command failed after $max_attempts attempts: $*"
-      return 1
-    fi
-    echo "command failed (attempt $attempt/$max_attempts), retrying in 5s..."
-    attempt=$((attempt + 1))
-    sleep 5
-    if [ "$refresh" = 1 ]; then
-      apt-get update
-    fi
-  done
-}
+ALL_DBS=(
+  mysql
+  oracle-mysql
+  postgres
+  yugabyte
+  mongodb
+  target-postgres
+)
 
-apt_retry() {
-  retry 1 "$@"
-}
-
-net_retry() {
-  retry 0 "$@"
-}
-
-apt-get update
-echo 'debconf debconf/frontend select Noninteractive' | debconf-set-selections
-
-apt_retry apt-get install -y --no-install-recommends \
-  wget \
-  git \
-  gettext-base \
-  make \
-  mariadb-client \
-  mbuffer \
-  postgresql-client
-
-# Do a bunch of Mongo things
-MONGOSH_DEB=mongodb-mongosh_${MONGOSH_VERSION}_amd64.deb
-MONGODB_TOOLS_DEB=mongodb-database-tools-debian13-x86_64-${MONGODB_TOOLS_VERSION}.deb
-
-net_retry wget -q -O "${DOWNLOAD_DIR}/${MONGOSH_DEB}" \
-  "https://downloads.mongodb.com/compass/${MONGOSH_DEB}"
-apt_retry apt-get install -y "${DOWNLOAD_DIR}/${MONGOSH_DEB}"
-rm -f "${DOWNLOAD_DIR}/${MONGOSH_DEB}"
-
-net_retry wget -q -O "${DOWNLOAD_DIR}/${MONGODB_TOOLS_DEB}" \
-  "https://fastdl.mongodb.org/tools/db/${MONGODB_TOOLS_DEB}"
-echo "${MONGODB_TOOLS_SHA256}  ${DOWNLOAD_DIR}/${MONGODB_TOOLS_DEB}" | sha256sum -c -
-apt_retry apt-get install -y "${DOWNLOAD_DIR}/${MONGODB_TOOLS_DEB}"
-rm -f "${DOWNLOAD_DIR}/${MONGODB_TOOLS_DEB}"
-
-dev-project/mongo/initiate-replica-set.sh
-
-# Build test databases
-tests/db/tap_mysql_db.sh
-tests/db/tap_oracle_mysql_db.sh
-tests/db/tap_postgres_db.sh
-tests/db/tap_yugabyte_db.sh
-tests/db/tap_mongodb.sh
-tests/db/target_postgres.sh
-
-# Install PipelineWise before the connectors so their concurrent pip installs
-# can reuse its warmed download cache. Each connector has its own virtualenv.
-if ! make pipelinewise -e pw_acceptlicenses=y; then
-    echo
-    echo "ERROR: Docker container not started. Failed to install PipelineWise."
-    exit 1
-fi
-
-# Isolated venv for the YugabyteDB FastSync executables so they get the
-# native-load-balancing psycopg2 driver instead of the main venv's psycopg2-binary.
-if ! make fastsync-yugabyte -e pw_acceptlicenses=y; then
-    echo
-    echo "ERROR: Docker container not started. Failed to install the YugabyteDB FastSync venv."
-    exit 1
-fi
-
-CONNECTORS=(
+ALL_CONNECTORS=(
   target-snowflake
   target-postgres
   tap-mysql
@@ -105,75 +28,201 @@ CONNECTORS=(
   transform-field
   tap-s3-csv
 )
-CONNECTOR_INSTALL_PARALLELISM=4
-CONNECTOR_INSTALL_LOG_DIR=${DOWNLOAD_DIR}/pipelinewise-connector-install
-CONNECTOR_INSTALL_PIDS=()
 
-stop_connector_installs() {
+DB_SEED_PIDS=()
+DB_SEED_NAMES=()
+DB_SEED_LOGS=()
+INSTALL_PIDS=()
+
+stop_background_jobs() {
   local pid
-  for pid in "${CONNECTOR_INSTALL_PIDS[@]}"; do
+  for pid in "${INSTALL_PIDS[@]}" "${DB_SEED_PIDS[@]}"; do
     kill "$pid" 2>/dev/null || true
   done
-  for pid in "${CONNECTOR_INSTALL_PIDS[@]}"; do
+  for pid in "${INSTALL_PIDS[@]}" "${DB_SEED_PIDS[@]}"; do
     wait "$pid" 2>/dev/null || true
   done
 }
 
-install_connector_batch() {
-  local connector
+run_db_seed_script() {
+  case "$1" in
+    mysql)
+      tests/db/tap_mysql_db.sh
+      ;;
+    oracle-mysql)
+      tests/db/tap_oracle_mysql_db.sh
+      ;;
+    postgres)
+      tests/db/tap_postgres_db.sh
+      ;;
+    yugabyte)
+      tests/db/tap_yugabyte_db.sh
+      ;;
+    mongodb)
+      dev-project/mongo/initiate-replica-set.sh
+      tests/db/tap_mongodb.sh
+      ;;
+    target-postgres)
+      tests/db/target_postgres.sh
+      ;;
+    *)
+      echo "ERROR: Unknown dev database selector: $1" >&2
+      return 1
+      ;;
+  esac
+}
+
+start_db_seeds() {
+  local spec=${PIPELINEWISE_DEV_DBS:-all}
+  local -a selected_dbs=()
+  local db
+  local log_file
+
+  if [ "$spec" = "none" ] || [ -z "$spec" ]; then
+    return 0
+  elif [ "$spec" = "all" ]; then
+    selected_dbs=("${ALL_DBS[@]}")
+  else
+    IFS=',' read -r -a selected_dbs <<< "$spec"
+  fi
+
+  mkdir -p "$DB_SEED_LOG_DIR"
+  for db in "${selected_dbs[@]}"; do
+    [ -n "$db" ] || continue
+    log_file=${DB_SEED_LOG_DIR}/${db}.log
+    DB_SEED_NAMES+=("$db")
+    DB_SEED_LOGS+=("$log_file")
+    echo "Starting ${db} test database seeding..."
+    run_db_seed_script "$db" >"$log_file" 2>&1 &
+    DB_SEED_PIDS+=("$!")
+  done
+}
+
+wait_for_db_seeds() {
+  local failed=0
+  local index
+  local db
+
+  for index in "${!DB_SEED_PIDS[@]}"; do
+    db=${DB_SEED_NAMES[$index]}
+    if wait "${DB_SEED_PIDS[$index]}"; then
+      echo "Finished ${db} test database seeding."
+    else
+      echo "ERROR: Failed to seed ${db} test database."
+      failed=1
+    fi
+  done
+
+  for index in "${!DB_SEED_LOGS[@]}"; do
+    db=${DB_SEED_NAMES[$index]}
+    echo
+    echo "----- ${db} test database seed log -----"
+    sed "s/^/[db:${db}] /" "${DB_SEED_LOGS[$index]}"
+  done
+
+  DB_SEED_PIDS=()
+  return "$failed"
+}
+
+install_component_batch() {
+  local component
   local failed=0
   local index
   local log_file
-  local -a batch_connectors=("$@")
+  local -a batch_components=("$@")
   local -a batch_logs=()
 
-  CONNECTOR_INSTALL_PIDS=()
-  for connector in "${batch_connectors[@]}"; do
-    log_file=${CONNECTOR_INSTALL_LOG_DIR}/${connector}.log
+  INSTALL_PIDS=()
+  for component in "${batch_components[@]}"; do
+    log_file=${CONNECTOR_INSTALL_LOG_DIR}/${component}.log
     batch_logs+=("$log_file")
-    echo "Starting ${connector} connector installation..."
-    make connectors \
-      -e pw_acceptlicenses=y \
-      -e pw_connector="$connector" >"$log_file" 2>&1 &
-    CONNECTOR_INSTALL_PIDS+=("$!")
+    echo "Starting ${component} installation..."
+    if [ "$component" = "fastsync-yugabyte" ]; then
+      make fastsync-yugabyte -e pw_acceptlicenses=y >"$log_file" 2>&1 &
+    else
+      make connectors \
+        -e pw_acceptlicenses=y \
+        -e pw_connector="$component" >"$log_file" 2>&1 &
+    fi
+    INSTALL_PIDS+=("$!")
   done
 
-  for index in "${!CONNECTOR_INSTALL_PIDS[@]}"; do
-    connector=${batch_connectors[$index]}
-    if wait "${CONNECTOR_INSTALL_PIDS[$index]}"; then
-      echo "Finished ${connector} connector installation."
+  for index in "${!INSTALL_PIDS[@]}"; do
+    component=${batch_components[$index]}
+    if wait "${INSTALL_PIDS[$index]}"; then
+      echo "Finished ${component} installation."
     else
-      echo "ERROR: Failed to install ${connector} connector."
+      echo "ERROR: Failed to install ${component}."
       failed=1
     fi
   done
 
   for index in "${!batch_logs[@]}"; do
-    connector=${batch_connectors[$index]}
+    component=${batch_components[$index]}
     echo
-    echo "----- ${connector} connector install log -----"
-    sed "s/^/[${connector}] /" "${batch_logs[$index]}"
+    echo "----- ${component} install log -----"
+    sed "s/^/[${component}] /" "${batch_logs[$index]}"
   done
 
-  CONNECTOR_INSTALL_PIDS=()
+  INSTALL_PIDS=()
   return "$failed"
 }
 
-mkdir -p "$CONNECTOR_INSTALL_LOG_DIR"
-trap 'stop_connector_installs; exit 130' INT
-trap 'stop_connector_installs; exit 143' TERM
+trap 'stop_background_jobs; exit 130' INT
+trap 'stop_background_jobs; exit 143' TERM
 
-connector_count=${#CONNECTORS[@]}
-for ((batch_start = 0; batch_start < connector_count; batch_start += CONNECTOR_INSTALL_PARALLELISM)); do
-  if ! install_connector_batch \
-    "${CONNECTORS[@]:batch_start:CONNECTOR_INSTALL_PARALLELISM}"; then
+# Seed selected test databases concurrently with PipelineWise installation.
+start_db_seeds
+
+# Install PipelineWise before the connectors and isolated YugabyteDB FastSync
+# venv so their concurrent pip installs reuse its warmed download cache.
+if ! make pipelinewise -e pw_acceptlicenses=y; then
     echo
-    echo "ERROR: Docker container not started. Failed to install one or more PipelineWise connectors."
+    echo "ERROR: Docker container not started. Failed to install PipelineWise."
+    stop_background_jobs
+    exit 1
+fi
+
+COMPONENTS=()
+if [ "${PIPELINEWISE_DEV_INSTALL_FASTSYNC_YUGABYTE:-1}" = "1" ]; then
+  COMPONENTS+=("fastsync-yugabyte")
+fi
+
+CONNECTOR_SPEC=${PIPELINEWISE_DEV_CONNECTORS:-all}
+if [ "$CONNECTOR_SPEC" = "all" ]; then
+  COMPONENTS+=("${ALL_CONNECTORS[@]}")
+elif [ "$CONNECTOR_SPEC" != "none" ] && [ -n "$CONNECTOR_SPEC" ]; then
+  IFS=',' read -r -a REQUESTED_CONNECTORS <<< "$CONNECTOR_SPEC"
+  for connector in "${REQUESTED_CONNECTORS[@]}"; do
+    [ -n "$connector" ] || continue
+    COMPONENTS+=("$connector")
+  done
+fi
+
+mkdir -p "$CONNECTOR_INSTALL_LOG_DIR"
+component_count=${#COMPONENTS[@]}
+for ((batch_start = 0; batch_start < component_count; batch_start += CONNECTOR_INSTALL_PARALLELISM)); do
+  if ! install_component_batch \
+    "${COMPONENTS[@]:batch_start:CONNECTOR_INSTALL_PARALLELISM}"; then
+    echo
+    echo "ERROR: Docker container not started. Failed to install one or more PipelineWise components."
+    stop_background_jobs
     exit 1
   fi
 done
 
+if ! wait_for_db_seeds; then
+    echo
+    echo "ERROR: Docker container not started. Failed to seed one or more test databases."
+    exit 1
+fi
+
 trap - INT TERM
+
+# Ensure cached pip wheels written as root remain readable by CI cache steps.
+if [ -d /root/.cache/pip ]; then
+  chmod -R a+rX /root/.cache/pip 2>/dev/null || true
+fi
 
 # Activate CLI virtual environment at every login
 sed -i '/motd/d' ~/.bashrc  # Delete any existing old DO_AT_LOGIN line from bashrc

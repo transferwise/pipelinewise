@@ -19,14 +19,16 @@ if [[ -z "${TAP_YUGABYTE_HOST}" || -z "${TAP_YUGABYTE_PORT}" || -z "${TAP_YUGABY
     exit 1
 fi
 
-# Create a password file for non-interactive connection. yugabyted ships only the
+# Create an isolated password file for non-interactive connection. yugabyted ships only the
 # bootstrap superuser, so the tap role and database have to be created here.
-PGPASSFILE=~/.pgpass
+PGPASSFILE="$(mktemp)"
+export PGPASSFILE
+trap 'rm -f "${PGPASSFILE}"' EXIT
 {
   echo "${TAP_YUGABYTE_HOST}:${TAP_YUGABYTE_PORT}:*:${TAP_YUGABYTE_SUPERUSER}:${TAP_YUGABYTE_SUPERUSER_PASSWORD}"
   echo "${TAP_YUGABYTE_HOST}:${TAP_YUGABYTE_PORT}:${TAP_YUGABYTE_DB}:${TAP_YUGABYTE_USER}:${TAP_YUGABYTE_PASSWORD}"
-} > ${PGPASSFILE}
-chmod 0600 ${PGPASSFILE}
+} > "${PGPASSFILE}"
+chmod 0600 "${PGPASSFILE}"
 
 PSQL_SUPER="psql -U ${TAP_YUGABYTE_SUPERUSER} -h ${TAP_YUGABYTE_HOST} -p ${TAP_YUGABYTE_PORT} -d ${TAP_YUGABYTE_SUPERUSER}"
 

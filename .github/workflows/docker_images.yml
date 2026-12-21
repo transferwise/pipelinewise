@@ -51,6 +51,8 @@ jobs:
           file: ${{ matrix.dockerfile }}
           build-args: ${{ matrix.build_args }}
           platforms: ${{ matrix.platform }}
+          cache-from: type=gha,scope=docker-image-${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=docker-image-${{ matrix.name }}
           load: true
           push: false
           tags: pipelinewise-ci:${{ matrix.name }}

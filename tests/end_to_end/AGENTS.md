@@ -65,8 +65,9 @@ through native and explicit-v3 FullSync/PartialSync for MariaDB, MySQL, and
 PostgreSQL. Reuse `target_snowflake/multiline_values.py`; do not normalize values
 in assertions. Connector integration separately covers Singer CSV loading.
 
-Native multiline coverage runs in the PostgreSQL partial, MySQL Iceberg and
-MariaDB native CI groups; the matrix contract enforces exact-once coverage.
+Native multiline coverage runs in the PostgreSQL partial, MySQL Iceberg
+extended and MariaDB multiline CI groups; the matrix contract enforces
+exact-once coverage.
 
 ## Credentials and destructive scope
 
@@ -96,8 +97,10 @@ MariaDB native CI groups; the matrix contract enforces exact-once coverage.
   Compose interpolation.
 - `entrypoint.sh` explicitly runs `tap_mysql_db.sh`, `tap_oracle_mysql_db.sh`,
   `tap_postgres_db.sh`, `tap_yugabyte_db.sh`, `tap_mongodb.sh`, and
-  `target_postgres.sh`; wire new seed scripts there. Alembic runs only after
-  successful `import_config` persists data-diff definitions.
+  `target_postgres.sh` (all enabled by default; CI scopes databases, containers,
+  and connectors per shard through `dev-project/ci_setup.sh`); wire new seed
+  scripts there. Alembic runs only after successful `import_config` persists
+  data-diff definitions.
 - tap-yugabyte reuses tap-postgres's YSQL-compatible schema/row-count helpers in
   `assertions.py` (`sql_get_columns_postgres`,
   `sql_dynamic_row_count_postgres`) via its own `run_query_tap_yugabyte` entry in

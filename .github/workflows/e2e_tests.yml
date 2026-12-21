@@ -49,12 +49,27 @@ jobs:
         continue-on-error: true
         run: ./scripts/ci_check_no_file_changes.sh python config e2e
 
+      - name: Set up Docker Buildx
+        if: steps.check.outcome == 'failure'
+        uses: docker/setup-buildx-action@v4
+        with:
+          buildkitd-flags: --allow-insecure-entitlement network.host
+
+      - name: Cache pip wheels for E2E containers
+        if: steps.check.outcome == 'failure'
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/pip-cache
+          key: >-
+            e2e-pip-py312-${{ hashFiles('setup.py', 'singer-connectors/*/setup.py', 'singer-connectors/*/requirements.txt', 'singer-connectors/*/pre_requirements.txt') }}
+          restore-keys: |
+            e2e-pip-py312-
+
       - name: Setup test containers
         if: steps.check.outcome == 'failure'
         run: |
           cp dev-project/.env.template dev-project/.env
-          docker compose -f dev-project/docker-compose.yml build --print | docker buildx bake --file - --allow network.host --load
-          docker compose -f dev-project/docker-compose.yml up -d --no-build
+          PIPELINEWISE_PIP_CACHE_DIR="${RUNNER_TEMP}/pip-cache" bash dev-project/ci_setup.sh --services all --write-build-cache
 
       - name: Wait for test containers to be ready
         timeout-minutes: 10
@@ -97,7 +112,9 @@ jobs:
 
       - name: Run SQL source and PostgreSQL target decimal integrations
         if: steps.check.outcome == 'failure'
-        run: docker exec -e ANSIBLE_DEPRECATION_WARNINGS pipelinewise bash scripts/test_decimal_connectors.sh postgres
+        run: |
+          docker exec -e ANSIBLE_DEPRECATION_WARNINGS pipelinewise bash scripts/test_decimal_connectors.sh postgres
+          docker exec pipelinewise chmod -R a+rX /root/.cache/pip
 
   e2e_tests_snowflake:
     name: ${{ matrix.check_name }}
@@ -107,197 +124,217 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - shard: conversion
+          - shard: connector-decimals-1
             check_name: e2e_tests_02
-            test_paths: >-
-              tests/end_to_end/target_snowflake/tap_postgres/test_auto_native_to_iceberg_pg_to_sf.py
-              tests/end_to_end/data_diff/test_mysql_to_snowflake.py
-              tests/end_to_end/target_snowflake/tap_mariadb/test_replicate_mariadb_replica_to_sf.py
-          - shard: publication
-            check_name: e2e_tests_03
-            test_paths: >-
-              tests/end_to_end/target_snowflake/tap_postgres/test_snowflake_iceberg_publisher.py
-              tests/end_to_end/test_numeric_replication.py::test_mysql_float_exact_snowflake[mariadb-v3]
+            services: none
+            test_paths: ''
             connector_test_paths: >-
+              tests/integration/test_decimals.py::test_float_fallback_retains_overflow_rows_nulls_and_stable_column
+              tests/integration/test_decimals.py::test_legacy_text_binary_key_matches_uppercase_fastsync_hex
               tests/integration/test_decimals.py::test_numeric_array_json_text_loads_like_parse_json_without_versioning
-              tests/integration/test_decimals.py::test_native_nan_float_key_loaded_twice_keeps_one_row
-          - shard: pg-partial
-            check_name: e2e_tests_04
-            test_paths: >-
-              tests/end_to_end/target_snowflake/tap_postgres/test_partial_sync_pg_to_sf.py
-              tests/end_to_end/target_snowflake/tap_postgres/test_multiline_native_pg_to_sf.py
-              tests/end_to_end/data_diff/test_postgres_to_snowflake.py
-              tests/end_to_end/target_snowflake/tap_mariadb/test_partial_sync_mariadb_to_sf.py::TestPartialSyncMariaDBToSF::test_partial_sync_removes_existing_row_deleted_from_source
-          - shard: mariadb-partial
-            check_name: e2e_tests_05
-            test_paths: >-
-              tests/end_to_end/target_snowflake/tap_mariadb/test_partial_sync_mariadb_to_sf.py::TestPartialSyncMariaDBToSF::test_partial_sync_if_table_does_not_exist_in_target
-              tests/end_to_end/target_snowflake/tap_mariadb/test_partial_sync_mariadb_to_sf.py::TestPartialSyncMariaDBToSF::test_terminated_partial_sync_kills_blocked_source_query
-              tests/end_to_end/target_snowflake/tap_mariadb/test_partial_sync_mariadb_to_sf.py::TestPartialSyncMariaDBToSF::test_partial_sync_if_there_is_additional_column_in_source
-              tests/end_to_end/target_snowflake/tap_mariadb/test_partial_sync_mariadb_to_sf.py::TestPartialSyncMariaDBToSF::test_partial_sync_if_there_is_additional_column_in_target
-              tests/end_to_end/target_snowflake/tap_mariadb/test_partial_sync_mariadb_to_sf.py::TestPartialSyncMariaDBToSF::test_partial_sync_mariadb_to_sf
-              tests/end_to_end/target_snowflake/tap_mariadb/test_partial_sync_mariadb_to_sf.py::TestPartialSyncMariaDBToSF::test_unbounded_empty_range_removes_target_only_row
-              tests/end_to_end/target_snowflake/tap_yugabyte/test_replicate_yugabyte_to_sf.py
-          - shard: pg-iceberg
-            check_name: e2e_tests_06
-            test_paths: >-
-              tests/end_to_end/target_snowflake/tap_postgres/test_iceberg_v3_postgres_to_sf.py::TestIcebergV3PostgresToSnowflake::test_full_and_bounded_partial_sync_preserve_multiline_bytes
-              tests/end_to_end/target_snowflake/tap_postgres/test_iceberg_v3_postgres_to_sf.py::TestIcebergV3PostgresToSnowflake::test_fullsync_hands_over_to_singer_on_managed_iceberg_v3
-              tests/end_to_end/target_snowflake/tap_mysql/test_iceberg_v3_mysql_to_sf.py::TestIcebergV3MySQLToSnowflake::test_fullsync_hands_over_to_singer_on_managed_iceberg_v3
-              tests/end_to_end/test_numeric_replication.py::test_postgres_float_nonfinite_snowflake[postgres-v3]
-          - shard: mariadb-iceberg
-            check_name: e2e_tests_07
-            test_paths: >-
-              tests/end_to_end/target_snowflake/tap_mariadb/test_iceberg_v3_mariadb_to_sf.py
-              tests/end_to_end/target_snowflake/tap_mongodb/test_replicate_mongodb_to_sf.py
-              tests/end_to_end/test_numeric_replication.py::test_mysql_float_exact_snowflake[mysql-v3]
-              tests/end_to_end/test_numeric_replication.py::test_mysql_float_exact_snowflake[mariadb-native]
-          - shard: mysql-iceberg
-            check_name: e2e_tests_08
-            test_paths: >-
-              tests/end_to_end/target_snowflake/test_source_transformation_exports.py
-              tests/end_to_end/target_snowflake/tap_mysql/test_iceberg_v3_mysql_to_sf.py::TestIcebergV3MySQLToSnowflake::test_full_and_bounded_partial_sync_preserve_multiline_bytes
-              tests/end_to_end/target_snowflake/tap_mysql/test_iceberg_v3_mysql_to_sf.py::TestIcebergV3MySQLToSnowflake::test_partial_sync_merges_a_bounded_range_into_managed_iceberg_v3
-              tests/end_to_end/target_snowflake/tap_mysql/test_multiline_native_mysql_to_sf.py
-              tests/end_to_end/target_snowflake/tap_postgres/test_defined_partial_sync_pg_to_sf.py
-              tests/end_to_end/target_snowflake/tap_s3/test_replicate_s3_to_sf.py
-              tests/end_to_end/target_snowflake/tap_mariadb/test_resync_mariadb_to_sf.py
-              tests/end_to_end/target_snowflake/tap_postgres/test_replicate_pg_to_sf_with_archive_load_files.py
-              tests/end_to_end/test_numeric_replication.py::test_legacy_decimal_float_migration_requires_opt_in[postgres-native]
-            connector_test_paths: >-
-              tests/integration/test_decimals.py::test_postgres_bounded_numeric_key_keeps_nan_and_canonical_identity
-          - shard: mariadb-native
-            check_name: e2e_tests_09
-            test_paths: >-
-              tests/end_to_end/target_snowflake/tap_mariadb/test_resync_mariadb_to_sf_table_size_check.py
-              tests/end_to_end/target_snowflake/tap_mariadb/test_replicate_mariadb_to_sf.py
-              tests/end_to_end/target_snowflake/tap_mariadb/test_defined_partial_sync_mariadb_to_sf.py
-              tests/end_to_end/target_snowflake/tap_mariadb/test_resync_mariadb_to_sf_with_split_large_files.py
-              tests/end_to_end/test_numeric_replication.py::test_decimal_fallback_snowflake[mariadb-native]
-          - shard: decimal-fastsync-postgres
-            check_name: e2e_tests_10
-            test_paths: >-
-              tests/end_to_end/test_numeric_replication.py::test_decimal_fastsync_snowflake[postgres-native]
-              tests/end_to_end/test_numeric_replication.py::test_decimal_fastsync_snowflake[yugabyte-native]
-              tests/end_to_end/target_snowflake/test_source_transformation_publication.py::test_transformations_are_private_through_publication
-              tests/end_to_end/target_snowflake/tap_postgres/test_iceberg_v3_postgres_to_sf.py::TestIcebergV3PostgresToSnowflake::test_partial_sync_merges_a_bounded_range_into_managed_iceberg_v3
-          - shard: decimal-migration
-            check_name: e2e_tests_11
-            test_paths: >-
-              tests/end_to_end/test_numeric_replication.py::test_legacy_decimal_float_migration_requires_opt_in[mysql-native]
-              tests/end_to_end/test_numeric_replication.py::test_legacy_decimal_float_migration_requires_opt_in[mysql-v3]
-              tests/end_to_end/test_numeric_replication.py::test_legacy_decimal_float_migration_requires_opt_in[mariadb-v3]
+              tests/integration/test_decimals.py::test_decimal_primary_keys_coalesce_equal_numeric_values
+              tests/integration/test_decimals.py::test_bounded_nan_retains_rows_in_copy_and_merge
+              tests/integration/test_decimals.py::test_decimal_archive_bounds_preserve_exact_text_and_ignore_nulls
+              tests/integration/test_runtime_contracts.py::test_cli_loads_utf8_and_acknowledges_committed_state
+              tests/integration/test_runtime_contracts.py::test_rejects_managed_v2_before_schema_changes
+          - shard: connector-decimals-2
+            check_name: e2e_tests_03
+            services: none
+            test_paths: ''
             connector_test_paths: >-
               tests/integration/test_decimals.py::test_float_tokens_load_nonfinite_values_into_existing_float_column
-          - shard: decimal-fallback-postgres
-            check_name: e2e_tests_12
+              tests/integration/test_decimals.py::test_legacy_float_decimal_keys_coalesce_collisions_and_keep_last_patch_and_delete
+              tests/integration/test_decimals.py::test_decimal_precision_reversal_in_one_process_refreshes_startup_cache
+              tests/integration/test_runtime_contracts.py::test_sparse_patch_batches_preserve_omitted_values_and_apply_null
+              tests/integration/test_decimals.py::test_float_fallback_keys_preserve_distinct_rows_across_batches
+              tests/integration/test_runtime_contracts.py::test_polymorphic_and_untyped_source_fields_load_after_flattening
+              tests/integration/test_decimals.py::test_native_nan_float_key_loaded_twice_keeps_one_row
+              tests/integration/test_runtime_contracts.py::test_cli_rejects_invalid_file_format_before_loading
+          - shard: connector-contracts
+            check_name: e2e_tests_04
+            services: none
+            test_paths: ''
+            connector_test_paths: >-
+              tests/integration/test_decimals.py::test_opt_in_exact_decimal_load_versions_history_and_retries_without_reversion
+              tests/integration/test_decimals.py::test_mysql_extended_composite_key_upgrade_preserves_historical_updates_and_deletes
+              tests/integration/test_runtime_contracts.py::test_failed_copy_or_merge_does_not_acknowledge_state
+              tests/integration/test_decimals.py::test_postgres_bounded_numeric_key_keeps_nan_and_canonical_identity
+              tests/integration/test_decimals.py::test_decimal_key_change_retains_existing_type_and_adds_other_columns
+              tests/integration/test_runtime_contracts.py::test_rejects_managed_text_variant_changes_without_versioning
+              tests/integration/test_runtime_contracts.py::test_rejects_table_format_change_without_altering_rows
+              tests/integration/test_runtime_contracts.py::test_rejects_managed_merge_on_read_before_schema_changes
+          - shard: target-publication
+            check_name: e2e_tests_05
+            services: none
             test_paths: >-
-              tests/end_to_end/test_numeric_replication.py::test_decimal_fallback_snowflake[postgres-native]
-              tests/end_to_end/test_numeric_replication.py::test_decimal_fallback_snowflake[postgres-v3]
-              tests/end_to_end/target_snowflake/tap_mariadb/test_replicate_mariadb_to_sf_with_custom_buffer_size.py
-              tests/end_to_end/test_numeric_replication.py::test_legacy_decimal_float_migration_requires_opt_in[postgres-v3]
-              tests/end_to_end/test_numeric_replication.py::test_legacy_decimal_float_migration_requires_opt_in[mariadb-native]
-          - shard: transformation-parity
+              tests/end_to_end/target_snowflake/tap_postgres/test_snowflake_iceberg_publisher.py
+              tests/end_to_end/target_snowflake/test_native_to_iceberg_converter.py::test_conversion_truncates_temporal_values_and_preserves_native_backup
+              tests/end_to_end/target_snowflake/test_native_to_iceberg_converter.py::test_cutover_recovers_lost_response
+          - shard: target-conversion-s3
+            check_name: e2e_tests_06
+            services: s3
+            test_paths: >-
+              tests/end_to_end/target_snowflake/test_native_to_iceberg_converter.py::test_mariadb_json_catalog_conversion_preserves_physical_type
+              tests/end_to_end/target_snowflake/test_native_to_iceberg_converter.py::test_default_then_promotes_copy
+              tests/end_to_end/target_snowflake/tap_s3/test_replicate_s3_to_sf.py
+          - shard: yugabyte-replicate
+            check_name: e2e_tests_07
+            services: yugabyte
+            test_paths: >-
+              tests/end_to_end/target_snowflake/tap_yugabyte/test_replicate_yugabyte_to_sf.py
+              tests/end_to_end/test_numeric_replication.py::test_yugabyte_bounded_numeric_key_snowflake
+          - shard: yugabyte-partial
+            check_name: e2e_tests_08
+            services: yugabyte
+            test_paths: >-
+              tests/end_to_end/target_snowflake/tap_yugabyte/test_partial_sync_yugabyte_to_sf.py
+              tests/end_to_end/target_snowflake/tap_yugabyte/test_partial_sync_repair_yugabyte_to_sf.py
+          - shard: yugabyte-recovery
+            check_name: e2e_tests_09
+            services: pg,yugabyte,target_pg
+            test_paths: >-
+              tests/end_to_end/test_yugabyte_recovery.py
+              tests/end_to_end/test_yugabyte_migration.py
+              tests/end_to_end/test_numeric_replication.py::test_decimal_fastsync_snowflake[yugabyte-native]
+          - shard: yugabyte-migration-diff
+            check_name: e2e_tests_10
+            services: pg,mariadb,mysql8,yugabyte,backend_db
+            test_paths: >-
+              tests/end_to_end/target_snowflake/tap_yugabyte/test_migrate_postgres_tap_to_yugabyte_sf.py
+              tests/end_to_end/data_diff/test_postgres_to_snowflake.py
+              tests/end_to_end/test_numeric_replication.py::test_postgres_float_nonfinite_snowflake[yugabyte-native]
+              tests/end_to_end/target_snowflake/test_source_transformation_exports.py
+          - shard: postgres-conversion
+            check_name: e2e_tests_11
+            services: pg
+            test_paths: >-
+              tests/end_to_end/target_snowflake/tap_postgres/test_auto_native_to_iceberg_pg_to_sf.py
+              tests/end_to_end/test_numeric_replication.py::test_postgres_float_nonfinite_snowflake[postgres-native]
+              tests/end_to_end/test_numeric_replication.py::test_decimal_fastsync_snowflake[postgres-native]
+              tests/end_to_end/target_snowflake/test_source_transformation_publication.py::test_bit_varying_conditions_match_snowflake
+          - shard: postgres-partial
+            check_name: e2e_tests_12
+            services: pg
+            test_paths: >-
+              tests/end_to_end/target_snowflake/tap_postgres/test_partial_sync_pg_to_sf.py
+              tests/end_to_end/target_snowflake/tap_postgres/test_resync_pg_to_sf_table_size_check.py
+              tests/end_to_end/target_snowflake/tap_postgres/test_iceberg_v3_postgres_to_sf.py::TestIcebergV3PostgresToSnowflake::test_full_and_bounded_partial_sync_preserve_multiline_bytes
+              tests/end_to_end/target_snowflake/tap_postgres/test_multiline_native_pg_to_sf.py
+          - shard: postgres-numeric
             check_name: e2e_tests_13
+            services: pg
+            test_paths: >-
+              tests/end_to_end/test_numeric_replication.py::test_postgres_bounded_numeric_key_snowflake
+              tests/end_to_end/target_snowflake/tap_postgres/test_replicate_pg_to_sf.py
+              tests/end_to_end/target_snowflake/tap_postgres/test_iceberg_v3_postgres_to_sf.py::TestIcebergV3PostgresToSnowflake::test_partial_sync_merges_a_bounded_range_into_managed_iceberg_v3
+              tests/end_to_end/target_snowflake/tap_postgres/test_resync_pg_to_sf_with_split_large_files.py
+          - shard: postgres-iceberg-decimals
+            check_name: e2e_tests_14
+            services: pg
+            test_paths: >-
+              tests/end_to_end/target_snowflake/tap_postgres/test_iceberg_v3_postgres_to_sf.py::TestIcebergV3PostgresToSnowflake::test_fullsync_hands_over_to_singer_on_managed_iceberg_v3
+              tests/end_to_end/test_numeric_replication.py::test_decimal_fastsync_snowflake[postgres-v3]
+              tests/end_to_end/test_numeric_replication.py::test_postgres_float_nonfinite_snowflake[postgres-v3]
+              tests/end_to_end/test_numeric_replication.py::test_legacy_decimal_float_migration_requires_opt_in[postgres-native]
+          - shard: postgres-fallback
+            check_name: e2e_tests_15
+            services: pg
+            test_paths: >-
+              tests/end_to_end/test_numeric_replication.py::test_decimal_fallback_snowflake[postgres-v3]
+              tests/end_to_end/test_numeric_replication.py::test_legacy_decimal_float_migration_requires_opt_in[postgres-v3]
+              tests/end_to_end/test_numeric_replication.py::test_decimal_fallback_snowflake[postgres-native]
+              tests/end_to_end/target_snowflake/tap_postgres/test_defined_partial_sync_pg_to_sf.py
+              tests/end_to_end/target_snowflake/tap_postgres/test_replicate_pg_to_sf_with_archive_load_files.py
+          - shard: mariadb-multiline
+            check_name: e2e_tests_16
+            services: mariadb
+            test_paths: >-
+              tests/end_to_end/target_snowflake/tap_mariadb/test_multiline_native_mariadb_to_sf.py
+              tests/end_to_end/test_numeric_replication.py::test_decimal_fastsync_snowflake[mariadb-v3]
+              tests/end_to_end/target_snowflake/tap_mariadb/test_iceberg_v3_mariadb_to_sf.py::TestIcebergV3MariaDBToSnowflake::test_full_and_bounded_partial_sync_preserve_multiline_bytes
+              tests/end_to_end/test_numeric_replication.py::test_decimal_fastsync_snowflake[mariadb-native]
+              tests/end_to_end/target_snowflake/tap_mariadb/test_partial_sync_mariadb_to_sf.py::TestPartialSyncMariaDBToSF::test_partial_sync_removes_existing_row_deleted_from_source
+              tests/end_to_end/target_snowflake/tap_mariadb/test_partial_sync_mariadb_to_sf.py::TestPartialSyncMariaDBToSF::test_partial_sync_if_there_is_additional_column_in_source
+          - shard: mariadb-fallback
+            check_name: e2e_tests_17
+            services: mariadb
+            test_paths: >-
+              tests/end_to_end/test_numeric_replication.py::test_decimal_fallback_snowflake[mariadb-v3]
+              tests/end_to_end/test_numeric_replication.py::test_legacy_decimal_float_migration_requires_opt_in[mariadb-v3]
+              tests/end_to_end/target_snowflake/tap_mariadb/test_defined_partial_sync_mariadb_to_sf.py
+              tests/end_to_end/test_numeric_replication.py::test_mysql_float_exact_snowflake[mariadb-native]
+              tests/end_to_end/target_snowflake/tap_mariadb/test_resync_mariadb_to_sf_with_split_large_files.py
+              tests/end_to_end/target_snowflake/tap_mariadb/test_partial_sync_mariadb_to_sf.py::TestPartialSyncMariaDBToSF::test_partial_sync_if_there_is_additional_column_in_target
+          - shard: mariadb-resync
+            check_name: e2e_tests_18
+            services: mariadb
+            test_paths: >-
+              tests/end_to_end/target_snowflake/tap_mariadb/test_resync_mariadb_to_sf_table_size_check.py
+              tests/end_to_end/target_snowflake/tap_mariadb/test_iceberg_v3_mariadb_to_sf.py::TestIcebergV3MariaDBToSnowflake::test_fullsync_hands_over_to_singer_on_managed_iceberg_v3
+              tests/end_to_end/target_snowflake/tap_mariadb/test_iceberg_v3_mariadb_to_sf.py::TestIcebergV3MariaDBToSnowflake::test_partial_sync_merges_a_bounded_range_into_managed_iceberg_v3
+              tests/end_to_end/test_numeric_replication.py::test_legacy_decimal_float_migration_requires_opt_in[mariadb-native]
+              tests/end_to_end/target_snowflake/tap_mariadb/test_resync_mariadb_to_sf.py
+              tests/end_to_end/target_snowflake/tap_mariadb/test_partial_sync_mariadb_to_sf.py::TestPartialSyncMariaDBToSF::test_partial_sync_mariadb_to_sf
+          - shard: mariadb-replicate-diff
+            check_name: e2e_tests_19
+            services: mariadb,backend_db
+            test_paths: >-
+              tests/end_to_end/target_snowflake/tap_mariadb/test_replicate_mariadb_to_sf.py
+              tests/end_to_end/target_snowflake/tap_mariadb/test_replicate_mariadb_to_sf_with_custom_buffer_size.py
+              tests/end_to_end/test_numeric_replication.py::test_decimal_fallback_snowflake[mariadb-native]
+              tests/end_to_end/target_snowflake/tap_mariadb/test_replicate_mariadb_replica_to_sf.py
+              tests/end_to_end/data_diff/test_mysql_to_snowflake.py
+              tests/end_to_end/target_snowflake/tap_mariadb/test_partial_sync_mariadb_to_sf.py::TestPartialSyncMariaDBToSF::test_unbounded_empty_range_removes_target_only_row
+          - shard: mysql-iceberg-unicode
+            check_name: e2e_tests_20
+            services: mysql8
+            test_paths: >-
+              tests/end_to_end/target_snowflake/tap_mysql/test_iceberg_v3_mysql_to_sf.py::TestIcebergV3MySQLToSnowflake::test_iceberg_replication_preserves_keys_and_supplementary_unicode
+              tests/end_to_end/test_numeric_replication.py::test_decimal_fastsync_snowflake[mysql-v3]
+              tests/end_to_end/test_numeric_replication.py::test_mysql_float_exact_snowflake[mysql-v3]
+              tests/end_to_end/test_numeric_replication.py::test_decimal_fallback_snowflake[mysql-native]
+          - shard: mysql-iceberg-extended
+            check_name: e2e_tests_21
+            services: mariadb,mysql8
+            test_paths: >-
+              tests/end_to_end/target_snowflake/tap_mysql/test_iceberg_v3_mysql_to_sf.py::TestIcebergV3MySQLToSnowflake::test_fullsync_hands_over_to_singer_on_managed_iceberg_v3
+              tests/end_to_end/test_numeric_replication.py::test_mysql_extended_types_snowflake
+              tests/end_to_end/target_snowflake/tap_mysql/test_multiline_native_mysql_to_sf.py
+              tests/end_to_end/target_snowflake/tap_mysql/test_iceberg_v3_mysql_to_sf.py::TestIcebergV3MySQLToSnowflake::test_partial_sync_merges_a_bounded_range_into_managed_iceberg_v3
+              tests/end_to_end/target_snowflake/tap_mariadb/test_partial_sync_mariadb_to_sf.py::TestPartialSyncMariaDBToSF::test_partial_sync_if_table_does_not_exist_in_target
+          - shard: mysql-decimals
+            check_name: e2e_tests_22
+            services: mysql8
+            test_paths: >-
+              tests/end_to_end/test_numeric_replication.py::test_decimal_fallback_snowflake[mysql-v3]
+              tests/end_to_end/test_numeric_replication.py::test_legacy_decimal_float_migration_requires_opt_in[mysql-v3]
+              tests/end_to_end/target_snowflake/tap_mysql/test_iceberg_v3_mysql_to_sf.py::TestIcebergV3MySQLToSnowflake::test_full_and_bounded_partial_sync_preserve_multiline_bytes
+              tests/end_to_end/test_numeric_replication.py::test_legacy_decimal_float_migration_requires_opt_in[mysql-native]
+              tests/end_to_end/test_numeric_replication.py::test_decimal_fastsync_snowflake[mysql-native]
+              tests/end_to_end/test_numeric_replication.py::test_mysql_float_exact_snowflake[mysql-native]
+          - shard: transformation-parity
+            check_name: e2e_tests_23
+            services: pg,mariadb,mysql8
             test_paths: >-
               tests/end_to_end/target_snowflake/test_source_transformation_publication.py::test_singer_and_fastsync_preserve_mapped_types_and_values
               tests/end_to_end/target_snowflake/test_source_transformation_publication.py::test_existing_singer_semantic_differences_remain_explicit
               tests/end_to_end/target_snowflake/test_source_transformation_publication.py::test_ambiguous_regex_is_rejected_before_export
-              tests/end_to_end/target_snowflake/test_source_transformation_publication.py::test_bit_varying_conditions_match_snowflake
-          - shard: numeric-boundaries
-            check_name: e2e_tests_14
-            test_paths: >-
-              tests/end_to_end/test_numeric_replication.py::test_yugabyte_bounded_numeric_key_snowflake
-              tests/end_to_end/test_numeric_replication.py::test_mysql_bounded_decimal_key_snowflake
-              tests/end_to_end/test_numeric_replication.py::test_mysql_extended_types_snowflake
               tests/end_to_end/test_numeric_replication.py::test_mysql_legacy_binary_width_partial_sync_snowflake
-              tests/end_to_end/target_snowflake/tap_mongodb/test_auto_native_to_iceberg_mongodb_to_sf.py
-          - shard: connector-evolution
-            check_name: e2e_tests_15
-            test_paths: ''
-            connector_test_paths: >-
-              tests/integration/test_decimals.py::test_opt_in_exact_decimal_load_versions_history_and_retries_without_reversion
-              tests/integration/test_decimals.py::test_decimal_precision_reversal_in_one_process_refreshes_startup_cache
-              tests/integration/test_decimals.py::test_decimal_archive_bounds_preserve_exact_text_and_ignore_nulls
-              tests/integration/test_runtime_contracts.py::test_cli_loads_utf8_and_acknowledges_committed_state
-              tests/integration/test_runtime_contracts.py::test_cli_rejects_invalid_file_format_before_loading
-              tests/integration/test_runtime_contracts.py::test_rejects_managed_text_variant_changes_without_versioning
-              tests/integration/test_decimals.py::test_float_fallback_keys_preserve_distinct_rows_across_batches
-              tests/integration/test_runtime_contracts.py::test_rejects_managed_merge_on_read_before_schema_changes
-              tests/integration/test_decimals.py::test_bounded_nan_retains_rows_in_copy_and_merge
-              tests/integration/test_runtime_contracts.py::test_rejects_managed_v2_before_schema_changes
-          - shard: connector-keys
-            check_name: e2e_tests_16
-            test_paths: >-
-              tests/end_to_end/target_snowflake/test_native_to_iceberg_converter.py::test_default_then_promotes_copy
-              tests/end_to_end/target_snowflake/test_native_to_iceberg_converter.py::test_conversion_truncates_temporal_values_and_preserves_native_backup
-            connector_test_paths: >-
-              tests/integration/test_decimals.py::test_legacy_text_binary_key_matches_uppercase_fastsync_hex
-          - shard: postgres-maintenance
-            check_name: e2e_tests_17
-            test_paths: >-
-              tests/end_to_end/target_snowflake/tap_postgres/test_resync_pg_to_sf_table_size_check.py
-              tests/end_to_end/target_snowflake/tap_postgres/test_replicate_pg_to_sf.py
-              tests/end_to_end/test_numeric_replication.py::test_decimal_fastsync_snowflake[postgres-v3]
-              tests/end_to_end/test_numeric_replication.py::test_mysql_float_exact_snowflake[mysql-native]
-              tests/end_to_end/test_numeric_replication.py::test_postgres_float_nonfinite_snowflake[yugabyte-native]
-          - shard: decimal-fastsync-mysql-family
-            check_name: e2e_tests_18
-            test_paths: >-
-              tests/end_to_end/test_numeric_replication.py::test_decimal_fastsync_snowflake[mysql-native]
-              tests/end_to_end/test_numeric_replication.py::test_decimal_fastsync_snowflake[mysql-v3]
-              tests/end_to_end/test_numeric_replication.py::test_decimal_fastsync_snowflake[mariadb-native]
-              tests/end_to_end/test_numeric_replication.py::test_decimal_fastsync_snowflake[mariadb-v3]
-            connector_test_paths: >-
-              tests/integration/test_runtime_contracts.py::test_sparse_patch_batches_preserve_omitted_values_and_apply_null
-              tests/integration/test_runtime_contracts.py::test_polymorphic_and_untyped_source_fields_load_after_flattening
-          - shard: decimal-fallback-mysql-family
-            check_name: e2e_tests_19
-            test_paths: >-
-              tests/end_to_end/test_numeric_replication.py::test_decimal_fallback_snowflake[mysql-native]
-              tests/end_to_end/test_numeric_replication.py::test_decimal_fallback_snowflake[mysql-v3]
-              tests/end_to_end/test_numeric_replication.py::test_decimal_fallback_snowflake[mariadb-v3]
-            connector_test_paths: >-
-              tests/integration/test_runtime_contracts.py::test_failed_copy_or_merge_does_not_acknowledge_state
-              tests/integration/test_decimals.py::test_decimal_primary_keys_coalesce_equal_numeric_values
-          - shard: connector-overflow
-            check_name: e2e_tests_20
-            test_paths: >-
-              tests/end_to_end/target_snowflake/tap_mysql/test_iceberg_v3_mysql_to_sf.py::TestIcebergV3MySQLToSnowflake::test_iceberg_replication_preserves_keys_and_supplementary_unicode
-            connector_test_paths: >-
-              tests/integration/test_decimals.py::test_float_fallback_retains_overflow_rows_nulls_and_stable_column
-              tests/integration/test_decimals.py::test_decimal_key_change_retains_existing_type_and_adds_other_columns
-          - shard: yugabyte-partial
-            check_name: e2e_tests_21
-            test_paths: >-
-              tests/end_to_end/target_snowflake/tap_yugabyte/test_partial_sync_yugabyte_to_sf.py
-              tests/end_to_end/target_snowflake/tap_yugabyte/test_partial_sync_repair_yugabyte_to_sf.py
-              tests/end_to_end/target_snowflake/tap_postgres/test_resync_pg_to_sf_with_split_large_files.py
-          - shard: yugabyte-recovery
-            check_name: e2e_tests_22
-            test_paths: >-
-              tests/end_to_end/test_yugabyte_recovery.py
-            connector_test_paths: >-
-              tests/integration/test_decimals.py::test_mysql_extended_composite_key_upgrade_preserves_historical_updates_and_deletes
-              tests/integration/test_runtime_contracts.py::test_rejects_table_format_change_without_altering_rows
-          - shard: postgres-float-parity
-            check_name: e2e_tests_23
-            test_paths: >-
-              tests/end_to_end/test_numeric_replication.py::test_postgres_float_nonfinite_snowflake[postgres-native]
-              tests/end_to_end/test_numeric_replication.py::test_postgres_bounded_numeric_key_snowflake
-              tests/end_to_end/test_yugabyte_migration.py
-            connector_test_paths: >-
-              tests/integration/test_decimals.py::test_legacy_float_decimal_keys_coalesce_collisions_and_keep_last_patch_and_delete
-          - shard: migration-multiline
+          - shard: transformation-privacy
             check_name: e2e_tests_24
+            services: pg,mariadb,mysql8
             test_paths: >-
-              tests/end_to_end/target_snowflake/tap_yugabyte/test_migrate_postgres_tap_to_yugabyte_sf.py
-              tests/end_to_end/target_snowflake/tap_mariadb/test_multiline_native_mariadb_to_sf.py
-          - shard: conversion-json-recovery
+              tests/end_to_end/target_snowflake/test_source_transformation_publication.py::test_transformations_are_private_through_publication
+              tests/end_to_end/test_numeric_replication.py::test_mysql_bounded_decimal_key_snowflake
+              tests/end_to_end/test_numeric_replication.py::test_mysql_float_exact_snowflake[mariadb-v3]
+          - shard: mongodb-mariadb-json
             check_name: e2e_tests_25
+            services: mariadb,mongodb
             test_paths: >-
-              tests/end_to_end/target_snowflake/test_native_to_iceberg_converter.py::test_cutover_recovers_lost_response
-              tests/end_to_end/target_snowflake/test_native_to_iceberg_converter.py::test_mariadb_json_catalog_conversion_preserves_physical_type
+              tests/end_to_end/target_snowflake/tap_mariadb/test_iceberg_v3_mariadb_to_sf.py::TestIcebergV3MariaDBJSONToSnowflake::test_json_roots_and_retained_text_across_replication_engines
+              tests/end_to_end/target_snowflake/tap_mongodb/test_auto_native_to_iceberg_mongodb_to_sf.py
+              tests/end_to_end/target_snowflake/tap_mongodb/test_replicate_mongodb_to_sf.py
+              tests/end_to_end/target_snowflake/tap_mariadb/test_partial_sync_mariadb_to_sf.py::TestPartialSyncMariaDBToSF::test_terminated_partial_sync_kills_blocked_source_query
     env:
       E2E_TEST_PATHS: ${{ matrix.test_paths }}
       PIPELINEWISE_E2E_NAMESPACE: >-
@@ -332,17 +369,42 @@ jobs:
             TARGET_SNOWFLAKE_USER \
             TARGET_SNOWFLAKE_WAREHOUSE
 
+      - name: Set up Python 3.12
+        if: steps.check.outcome == 'failure' && matrix.test_paths == '' && matrix.connector_test_paths != ''
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            singer-connectors/target-snowflake/setup.py
+            singer-connectors/singer-python/setup.py
+
+      - name: Set up Docker Buildx
+        if: steps.check.outcome == 'failure' && matrix.test_paths != ''
+        uses: docker/setup-buildx-action@v4
+        with:
+          buildkitd-flags: --allow-insecure-entitlement network.host
+
+      - name: Restore pip wheels for E2E containers
+        if: steps.check.outcome == 'failure' && matrix.test_paths != ''
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/pip-cache
+          key: >-
+            e2e-pip-py312-${{ hashFiles('setup.py', 'singer-connectors/*/setup.py', 'singer-connectors/*/requirements.txt', 'singer-connectors/*/pre_requirements.txt') }}
+          restore-keys: |
+            e2e-pip-py312-
+
       - name: Setup test containers
-        if: steps.check.outcome == 'failure'
+        if: steps.check.outcome == 'failure' && matrix.test_paths != ''
         run: |
           cp dev-project/.env.template dev-project/.env
           echo "$TARGET_SNOWFLAKE_PRIVATE_KEY" > dev-project/snowflake.pem
           chmod 600 dev-project/snowflake.pem
-          docker compose -f dev-project/docker-compose.yml build --print | docker buildx bake --file - --allow network.host --load
-          docker compose -f dev-project/docker-compose.yml up -d --no-build
+          PIPELINEWISE_PIP_CACHE_DIR="${RUNNER_TEMP}/pip-cache" bash dev-project/ci_setup.sh --services "${{ matrix.services }}"
 
       - name: Wait for test containers to be ready
-        if: steps.check.outcome == 'failure'
+        if: steps.check.outcome == 'failure' && matrix.test_paths != ''
         timeout-minutes: 10
         run: |
           readiness_started_at=$(date +%s)
@@ -388,18 +450,25 @@ jobs:
       - name: Run Snowflake decimal connector integrations
         if: steps.check.outcome == 'failure' && matrix.connector_test_paths != ''
         run: |
-          docker exec \
-          -e ANSIBLE_DEPRECATION_WARNINGS \
-          -e TARGET_SNOWFLAKE_ACCOUNT \
-          -e TARGET_SNOWFLAKE_AWS_ACCESS_KEY \
-          -e TARGET_SNOWFLAKE_AWS_SECRET_ACCESS_KEY \
-          -e TARGET_SNOWFLAKE_DBNAME \
-          -e TARGET_SNOWFLAKE_FILE_FORMAT \
-          -e TARGET_SNOWFLAKE_PRIVATE_KEY=/opt/pipelinewise/.ssh/snowflake.pem \
-          -e TARGET_SNOWFLAKE_S3_BUCKET \
-          -e TARGET_SNOWFLAKE_S3_KEY_PREFIX \
-          -e TARGET_SNOWFLAKE_SCHEMA \
-          -e TARGET_SNOWFLAKE_STAGE \
-          -e TARGET_SNOWFLAKE_USER \
-          -e TARGET_SNOWFLAKE_WAREHOUSE \
-          pipelinewise bash scripts/test_decimal_connectors.sh snowflake ${{ matrix.connector_test_paths }}
+          if [ -n "$E2E_TEST_PATHS" ]; then
+            docker exec \
+            -e ANSIBLE_DEPRECATION_WARNINGS \
+            -e TARGET_SNOWFLAKE_ACCOUNT \
+            -e TARGET_SNOWFLAKE_AWS_ACCESS_KEY \
+            -e TARGET_SNOWFLAKE_AWS_SECRET_ACCESS_KEY \
+            -e TARGET_SNOWFLAKE_DBNAME \
+            -e TARGET_SNOWFLAKE_FILE_FORMAT \
+            -e TARGET_SNOWFLAKE_PRIVATE_KEY=/opt/pipelinewise/.ssh/snowflake.pem \
+            -e TARGET_SNOWFLAKE_S3_BUCKET \
+            -e TARGET_SNOWFLAKE_S3_KEY_PREFIX \
+            -e TARGET_SNOWFLAKE_SCHEMA \
+            -e TARGET_SNOWFLAKE_STAGE \
+            -e TARGET_SNOWFLAKE_USER \
+            -e TARGET_SNOWFLAKE_WAREHOUSE \
+            pipelinewise bash scripts/test_decimal_connectors.sh snowflake ${{ matrix.connector_test_paths }}
+          else
+            echo "$TARGET_SNOWFLAKE_PRIVATE_KEY" > dev-project/snowflake.pem
+            chmod 600 dev-project/snowflake.pem
+            TARGET_SNOWFLAKE_PRIVATE_KEY="$PWD/dev-project/snowflake.pem" \
+              bash scripts/test_decimal_connectors.sh snowflake ${{ matrix.connector_test_paths }}
+          fi

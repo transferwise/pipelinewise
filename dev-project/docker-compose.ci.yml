@@ -1,0 +1,4 @@
+services:
+  pipelinewise:
+    volumes:
+      - ${PIPELINEWISE_PIP_CACHE_DIR}:/root/.cache/pip

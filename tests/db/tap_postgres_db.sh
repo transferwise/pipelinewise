@@ -17,10 +17,12 @@ if [[ -z "${TAP_POSTGRES_HOST}" || -z "${TAP_POSTGRES_PORT}" || -z "${TAP_POSTGR
     exit 1
 fi
 
-# Create a postgres password file for non-interaction connection
-PGPASSFILE=~/.pgpass
-echo ${TAP_POSTGRES_HOST}:${TAP_POSTGRES_PORT}:${TAP_POSTGRES_DB}:${TAP_POSTGRES_USER}:${TAP_POSTGRES_PASSWORD} > ${PGPASSFILE}
-chmod 0600 ${PGPASSFILE}
+# Create an isolated password file so parallel DB seed scripts do not clobber ~/.pgpass
+PGPASSFILE="$(mktemp)"
+export PGPASSFILE
+trap 'rm -f "${PGPASSFILE}"' EXIT
+echo "${TAP_POSTGRES_HOST}:${TAP_POSTGRES_PORT}:${TAP_POSTGRES_DB}:${TAP_POSTGRES_USER}:${TAP_POSTGRES_PASSWORD}" > "${PGPASSFILE}"
+chmod 0600 "${PGPASSFILE}"
 
 # Build the test Databases
 TEST_DB_SQL=${PWD}/tap_postgres_data.sql
