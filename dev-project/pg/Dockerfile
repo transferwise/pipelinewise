@@ -5,13 +5,14 @@ COPY --chown=postgres:postgres --chmod=600 server.key /var/lib/postgresql/server
 
 # The base image ships decoderbufs and pgoutput but not wal2json, which
 # tap-postgres needs for logical decoding, so it is compiled here.
-# clang/llvm must match the major the base image was built against, since PGXS
-# hardcodes it as CLANG=clang-21 for the JIT bitcode step.
+# Disable PGXS LLVM bitcode (with_llvm=no): wal2json is a logical decoding
+# output plugin rather than a JIT-inlined SQL function, and skipping bitcode
+# avoids pinning Alpine clang/llvm to the base image's PGXS CLANG major.
 RUN apk update
-RUN apk add --no-cache --virtual .debezium-build-deps gcc clang21 llvm21 git make musl-dev pkgconf \
+RUN apk add --no-cache --virtual .debezium-build-deps gcc git make musl-dev pkgconf \
     && git clone --depth 1 --branch wal2json_2_6 https://github.com/eulerto/wal2json.git \
     && cd /wal2json \
-    && make && make install \
+    && make with_llvm=no && make with_llvm=no install \
     && cd / \
     && rm -rf wal2json \
     && apk del .debezium-build-deps
