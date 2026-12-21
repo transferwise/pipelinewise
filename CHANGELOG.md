@@ -1,4 +1,4 @@
-0.104.0 (2026-12-20)
+0.104.0 (2026-12-21)
 --------------------
 
 - Opt in to applying Singer upserts and source deletes in one `MERGE` per staged file with `delete_in_merge: true`. This applies to keyed native and managed Iceberg v3 Snowflake tables. Keyless loads, FastSync, and the default delete behavior are unchanged.
