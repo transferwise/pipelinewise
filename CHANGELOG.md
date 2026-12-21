@@ -1,4 +1,4 @@
-0.104.0 (2026-12-19)
+0.104.0 (2026-12-21)
 --------------------
 
 - Add the optional `tap-mysql` setting `db_conn.cache_binlog_table_metadata` (default `false`). When enabled, `tap-mysql` skips `information_schema.columns` lookups for unselected tables and caches selected-table column metadata per `(schema, table)` and active `table_id` across binlog rotations.
