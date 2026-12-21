@@ -207,10 +207,15 @@ Metadata columns are always added automatically. `_SDC_EXTRACTED_AT` and
 `_SDC_BATCHED_AT` describe ingestion, and `_SDC_DELETED_AT` carries source-delete
 events.
 
-Every non-empty stream load removes target rows whose `_SDC_DELETED_AT` is not
-NULL before acknowledging state. The deletion predicate covers the whole table. Metadata
-columns remain present for subsequent delete processing. Source deletes must be
-emitted by the tap; key-based incremental replication cannot discover them.
+A keyed Singer stream uses one `MERGE` per staged file on native and managed
+Iceberg v3 tables. It upserts live records and removes matching rows for
+source deletes. An unmatched delete record does not insert a row. The
+`MERGE` does not sweep historical delete markers.
+
+Keyless streams append with `COPY INTO` and run a separate delete for non-null
+`_SDC_DELETED_AT` markers after a nonempty load. The target applies deletes
+before acknowledging state. The tap must emit source-delete events;
+key-based incremental replication cannot discover them.
 
 ### To run tests:
 

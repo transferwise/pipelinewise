@@ -564,6 +564,10 @@ def test_snowflake_e2e_matrix_contract():
         ),
         'connector-keys': (
             'tests/integration/test_decimals.py::test_legacy_text_binary_key_matches_uppercase_fastsync_hex',
+            'tests/integration/test_runtime_contracts.py::'
+            'test_keyed_merge_applies_tombstones_and_preserves_patch_replay',
+            'tests/integration/test_runtime_contracts.py::'
+            'test_keyless_copy_cleans_delete_markers_only_on_nonempty_load',
         ),
         'decimal-fastsync-mysql-family': (
             'tests/integration/test_runtime_contracts.py::test_sparse_patch_batches_preserve_omitted_values_and_apply_null',

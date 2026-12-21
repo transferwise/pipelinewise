@@ -1,3 +1,8 @@
+0.104.0 (2026-12-21)
+--------------------
+
+- Apply Singer upserts and source deletes in one `MERGE` per staged file for keyed native and managed Iceberg v3 Snowflake tables. Keyed loads no longer sweep historical delete markers. Keyless loads and FastSync are unchanged. See [Snowflake delete handling](docs/connectors/targets/snowflake.rst#snowflake-delete-handling).
+
 0.103.6 (2026-12-11)
 --------------------
 

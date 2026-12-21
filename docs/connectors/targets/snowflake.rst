@@ -210,6 +210,28 @@ Managed Iceberg selection is tap-level. Target YAML rejects the removed
 :ref:`snowflake_iceberg`.
 
 
+.. _snowflake_delete_handling:
+
+Delete handling
+---------------
+
+A keyed Singer stream uses one ``MERGE`` per staged file on native and
+managed Iceberg v3 tables. A source-delete record removes the matching target
+row, if present. Live records update or insert rows, including changes to
+application soft-delete columns. Sparse PATCH updates preserve omitted
+values and can use more than one file per flush. Keyed loads do not sweep
+historical delete markers.
+
+A keyless stream declares no row key in Singer. If keyless streams are
+allowed, the target appends their records with ``COPY INTO`` and separately
+removes all rows with a non-null ``_SDC_DELETED_AT`` marker after a nonempty
+load. Without a key, a source-delete record cannot identify a previously
+loaded row that has no marker.
+
+The target applies deletes before acknowledging Singer state. FastSync is
+unchanged.
+
+
 String columns
 --------------
 

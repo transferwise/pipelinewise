@@ -22,7 +22,7 @@ def schema_message(stream, keys):
 
 def mock_db_sync(config, schema, *args):
     """Mock Snowflake access while using the actual buffered-row identity."""
-    db = Mock(record_update_mode=None, data_flattening_max_level=0)
+    db = Mock(connection_config=config, record_update_mode=None, data_flattening_max_level=0)
     db.stream_schema_message = schema
     db.flatten_schema = schema['schema']['properties']
     db.effective_key_properties.return_value = schema['key_properties']
@@ -162,12 +162,14 @@ def test_first_durable_checkpoint_uses_latest_state_not_first_buffered_state():
 @pytest.mark.parametrize('failure_stage', ['load', 'delete'])
 def test_parallel_flush_failure_never_acknowledges_pending_state(failure_stage):
     state = {'bookmarks': {'db-success': {'log_pos': 10}, 'db-failing': {'log_pos': 10}}}
-    messages = [schema_message(stream, ['id']) for stream in ['db-success', 'db-failing']]
-    messages.extend([
+    failing_keys = [] if failure_stage == 'delete' else ['id']
+    messages = [
+        schema_message('db-success', ['id']),
+        schema_message('db-failing', failing_keys),
         {'type': 'RECORD', 'stream': 'db-success', 'record': {'id': '1'}},
         {'type': 'RECORD', 'stream': 'db-failing', 'record': {'id': '1'}},
         {'type': 'STATE', 'value': state},
-    ])
+    ]
 
     def create_db(config, schema, *args):
         db = mock_db_sync(config, schema, *args)
@@ -183,6 +185,8 @@ def test_parallel_flush_failure_never_acknowledges_pending_state(failure_stage):
     with patch('target_snowflake.DbSync', side_effect=create_db), \
             patch('target_snowflake.flush_records', side_effect=load), redirect_stdout(output), \
             pytest.raises(RuntimeError, match='batch failed'):
-        target_snowflake.persist_lines({'parallelism': 2, 'flush_all_streams': True}, map(json.dumps, messages))
+        target_snowflake.persist_lines(
+            {'parallelism': 2, 'flush_all_streams': True, 'primary_key_required': False}, map(json.dumps, messages),
+        )
 
     assert output.getvalue() == ''

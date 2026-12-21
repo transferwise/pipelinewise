@@ -10,11 +10,20 @@ these recipes aligned when the matrix changes.
 These groups mirror `.github/workflows/e2e_tests.yml` in required-check order
 `e2e_tests_01` through `e2e_tests_25`; update both together. CI runs twenty-four
 Snowflake groups concurrently on isolated runners; local groups share/reset
-fixtures/config and must run serially:
+fixtures/config and must run serially.
+
+Use the same Ansible deprecation setting as CI. The E2E command helper treats
+any stderr output as a failure, even when the command exits successfully.
 
 ```bash
-run_e2e() { docker exec -t pipelinewise pytest "$@" -vx --timer-top-n 10; }
-run_sf_decimal() { docker exec -t pipelinewise bash scripts/test_decimal_connectors.sh snowflake "$@"; }
+run_e2e() {
+  docker exec -t -e ANSIBLE_DEPRECATION_WARNINGS=False \
+    pipelinewise pytest "$@" -vx --timer-top-n 10
+}
+run_sf_decimal() {
+  docker exec -t -e ANSIBLE_DEPRECATION_WARNINGS=False \
+    pipelinewise bash scripts/test_decimal_connectors.sh snowflake "$@"
+}
 
 run_e2e \
   tests/end_to_end/test_target_postgres.py \
@@ -138,7 +147,9 @@ run_e2e \
   tests/end_to_end/target_snowflake/test_native_to_iceberg_converter.py::test_conversion_truncates_temporal_values_and_preserves_native_backup
 
 run_sf_decimal \
-  tests/integration/test_decimals.py::test_legacy_text_binary_key_matches_uppercase_fastsync_hex
+  tests/integration/test_decimals.py::test_legacy_text_binary_key_matches_uppercase_fastsync_hex \
+  tests/integration/test_runtime_contracts.py::test_keyed_merge_applies_tombstones_and_preserves_patch_replay \
+  tests/integration/test_runtime_contracts.py::test_keyless_copy_cleans_delete_markers_only_on_nonempty_load
 
 run_e2e \
   tests/end_to_end/target_snowflake/tap_postgres/test_resync_pg_to_sf_table_size_check.py \

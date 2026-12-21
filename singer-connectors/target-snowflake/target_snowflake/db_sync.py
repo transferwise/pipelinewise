@@ -569,7 +569,7 @@ class DbSync:
         inserts = 0
         updates = 0
 
-        # Insert or Update with MERGE command if primary key defined
+        # Apply upserts and deletes together when the stream has an effective key.
         if self.effective_key_properties():
             try:
                 inserts, updates = self._load_file_merge(
@@ -615,7 +615,6 @@ class DbSync:
 
     @sanitize_snowflake_errors
     def _load_file_merge(self, s3_key, stream, columns_with_trans, update_columns=None) -> Tuple[int, int]:
-        # MERGE does insert and update
         inserts = 0
         updates = 0
         with self.open_connection() as connection:
