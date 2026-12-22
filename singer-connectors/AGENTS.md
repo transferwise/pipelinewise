@@ -100,6 +100,28 @@ plaintext-upload and encryption-exclusion recipe is in
   each stream's acknowledged history. Preserve complete GTID sets and replay
   fences; only new complete-history captures may set `gtid_complete: true`.
   Test interrupted large transactions on both MySQL and MariaDB.
+- MySQL `information_schema.columns` returns the source's live schema, never
+  the historical schema at an older binlog position. Over-evicting an unrelated
+  table's `reader.table_map` or cached column metadata on DDL in a lagging sync
+  decodes pre-DDL rows against a later column layout and silently corrupts
+  values. Scope DDL invalidation to affected physical `(schema, table)` pairs
+  (respecting `lower_case_table_names` case-equivalence) and test lagging
+  pre-DDL backlogs on MySQL and MariaDB in both GTID and file/position modes
+  where one table's old layout is cached, the live source already exposes its
+  new layout, and unrelated DDL arrives before that table's own DDL, checking
+  emitted column values.
+- Composite `tap_stream_id` patterns joining physical components with `-`
+  (such as `{{schema_name}}-{{table_name}}` or database-prefixed patterns in
+  `tap_properties.py`) are lossy when names contain hyphens (e.g.
+  `sales-prod.orders` vs `sales.prod-orders`), and case-insensitive matching
+  can also conflate tables differing only by case. Carry full physical identity
+  (e.g. `(schema, table)`, plus database where the pattern includes it) across
+  `selection.json`, catalog resolution, and connector routing, and account for
+  hyphen-splitting target stream parsing (`stream_name_to_dict` in
+  `target-snowflake` and `target-postgres`). When adding or modifying
+  stream-collision guards, documented YAML workarounds, or opt-in settings,
+  verify the `YAML -> Config -> selection.json -> discover/merge_schemas ->
+  connector` path in both enabled and default-off configurations.
 
 ## Snowflake traps
 
