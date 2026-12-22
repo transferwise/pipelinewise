@@ -136,6 +136,7 @@ class Config:
             cls.validate_source_transformations(tap_data, targets[target_id])
             cls.validate_yugabyte_log_based_port(tap_data)
             cls.validate_yugabyte_route(tap_data, targets[target_id])
+            cls.validate_unique_tap_stream_ids(tap_data)
 
             # Add generated extra keys that not available in the YAML
             tap_data['files'] = config.get_connector_files(
@@ -391,6 +392,8 @@ class Config:
         Returns: List of dictionaries of selected streams
         """
         selection = []
+        pattern = utils.get_tap_property(tap, 'tap_stream_id_pattern') or ''
+        has_physical_schema_table = '{{schema_name}}' in pattern and '{{table_name}}' in pattern
 
         for schema in tap.get('schemas', []):
             schema_name = schema.get('source_schema')
@@ -400,23 +403,59 @@ class Config:
                 replication_method = table.get(
                     'replication_method', utils.get_tap_default_replication_method(tap)
                 )
-                selection.append(
-                    utils.delete_empty_keys(
-                        {
-                            'tap_stream_id': utils.get_tap_stream_id(
-                                tap, tap['db_conn'].get('dbname'), schema_name, table_name
-                            ),
-                            'replication_method': replication_method,
-                            # Add replication_key only if replication_method is INCREMENTAL
-                            'replication_key': table.get('replication_key')
-                            if replication_method == 'INCREMENTAL' else None,
-                            'sync_start_from': sync_start_from
-                            if sync_start_from else None
-                        }
-                    )
-                )
+                entry = {
+                    'tap_stream_id': utils.get_tap_stream_id(
+                        tap, tap['db_conn'].get('dbname'), schema_name, table_name
+                    ),
+                    'replication_method': replication_method,
+                    # Add replication_key only if replication_method is INCREMENTAL
+                    'replication_key': table.get('replication_key')
+                    if replication_method == 'INCREMENTAL' else None,
+                    'sync_start_from': sync_start_from
+                    if sync_start_from else None,
+                }
+                if has_physical_schema_table:
+                    entry['source_schema'] = schema_name
+                    entry['table_name'] = table_name
+                selection.append(utils.delete_empty_keys(entry))
 
         return selection
+
+    @classmethod
+    def validate_unique_tap_stream_ids(cls, tap: dict) -> None:
+        """Reject distinct selected tables whose generated tap_stream_id collides."""
+        dbname = tap.get('db_conn', {}).get('dbname')
+        seen_exact: dict[str, tuple[str | None, str | None]] = {}
+        seen_folded: dict[str, tuple[str | None, str | None, str]] = {}
+        for schema in tap.get('schemas', []):
+            schema_name = schema.get('source_schema')
+            for table in schema.get('tables', []):
+                table_name = table.get('table_name')
+                tap_stream_id = utils.get_tap_stream_id(tap, dbname, schema_name, table_name)
+                physical_pair = (schema_name, table_name)
+                existing = seen_exact.get(tap_stream_id)
+                if existing is not None and existing != physical_pair:
+                    raise InvalidConfigException(
+                        f'Tap "{tap.get("id")}" selects multiple tables with the same tap_stream_id '
+                        f'"{tap_stream_id}": {existing[0]}.{existing[1]} and {schema_name}.{table_name}. '
+                        'Remove or rename one of the colliding tables, or split them into separate taps.'
+                    )
+                seen_exact[tap_stream_id] = physical_pair
+
+                folded_id = tap_stream_id.casefold()
+                folded_pair = ((schema_name or '').casefold(), (table_name or '').casefold())
+                prev = seen_folded.get(folded_id)
+                if (
+                    prev is not None
+                    and ((prev[0] or '').casefold(), (prev[1] or '').casefold()) != folded_pair
+                ):
+                    raise InvalidConfigException(
+                        f'Tap "{tap.get("id")}" selects multiple tables with colliding tap_stream_id '
+                        f'"{prev[2]}" / "{tap_stream_id}": {prev[0]}.{prev[1]} and '
+                        f'{schema_name}.{table_name}. Remove or rename one of the colliding tables, '
+                        'or split them into separate taps.'
+                    )
+                seen_folded[folded_id] = (schema_name, table_name, tap_stream_id)
 
     @classmethod
     def validate_yugabyte_route(cls, tap: Dict, target: Dict) -> None:

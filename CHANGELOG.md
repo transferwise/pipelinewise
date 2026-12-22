@@ -1,3 +1,14 @@
+0.104.0 (2026-12-21)
+--------------------
+
+- Add the optional `tap-mysql` setting `db_conn.cache_binlog_table_metadata` (default `false`). When enabled, `tap-mysql` skips `information_schema.columns` lookups for unselected tables and caches selected-table column metadata per `(schema, table)` and active `table_id` across binlog rotations; incomplete catalog metadata falls back to uncached lookups.
+- Scope `tap-mysql` binlog DDL invalidation to the physical tables affected by the statement (or the dropped schema on `DROP DATABASE`/`DROP SCHEMA`), preserving cached metadata and `table_id` mappings for unaffected tables in the same schema. Ordinary binlog file transitions clear `table_id` mappings while retaining cached metadata; `table_id` physical-table mismatches drop stale mappings, and server restarts (`STOP_EVENT` or zero-timestamp restart rotations), stream reconnects, affected DDL, and changed `table_id` values refresh cached metadata. See [MySQL/MariaDB operational notes](docs/connectors/taps/mysql.rst#operational-notes).
+- Carry physical `(source_schema, table_name)` through `selection.json`, catalog merging, stream selection, `tap_info`, FastSync selection and automatic `run_tap` dispatch, and `tap-mysql` catalog resolution. An unselected table sharing a `tap_stream_id` (such as `sales.prod-orders` beside `sales-prod.orders`) is no longer selected or resolved, and ambiguous case-insensitive selection matches are rejected during discovery.
+- Reject remaining `tap_stream_id` collisions during `validate`, `import_config`, `discover_tap`, `tap-mysql` `resolve_catalog()`, and binlog `generate_streams_map()`. Match `tap-mysql` binlog rows by exact `(schema, table)` pair and prefer exact `(schema, table)` matching for `TRUNCATE` handling with case-insensitive fallback only when no exact match exists on case-insensitive sources.
+- Share normalised transaction start and end recognition across `tap-mysql` binlog checkpoint tracking and legacy bookmark boundary recovery.
+- Keep existing per-rotation lookup behaviour on existing taps by default. Opt in per tap with `db_conn.cache_binlog_table_metadata: true` without state or server configuration changes.
+- Recover from an `Ambiguous tap_stream_id` or `Ambiguous binlog tap_stream_id` error on upgrade by running `import_config` to refresh `selection.json` when YAML selects only one table. When YAML selects both colliding tables, remove or rename one of them, or split them into separate taps.
+
 0.103.6 (2026-12-11)
 --------------------
 

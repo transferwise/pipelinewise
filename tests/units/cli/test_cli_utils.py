@@ -246,6 +246,18 @@ class TestUtils:
         valid_tap = cli.utils.load_yaml('{}/resources/tap-valid-mysql.yml'.format(os.path.dirname(__file__)))
         assert cli.utils.validate(valid_tap, schema) is None
 
+        # Optional boolean cache_binlog_table_metadata flag is accepted when boolean and rejected otherwise
+        valid_tap_with_cache = {
+            **valid_tap,
+            'db_conn': {**valid_tap['db_conn'], 'cache_binlog_table_metadata': True},
+        }
+        assert cli.utils.validate(valid_tap_with_cache, schema) is None
+        invalid_tap_with_cache = {
+            **valid_tap,
+            'db_conn': {**valid_tap['db_conn'], 'cache_binlog_table_metadata': 'true'},
+        }
+        self.assert_json_is_invalid(schema, invalid_tap_with_cache)
+
         # Invalid instance should exit
         invalid_tap = cli.utils.load_yaml('{}/resources/tap-invalid.yml'.format(os.path.dirname(__file__)))
         self.assert_json_is_invalid(schema, invalid_tap)

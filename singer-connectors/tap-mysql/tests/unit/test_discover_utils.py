@@ -1,7 +1,7 @@
 from unittest.mock import MagicMock, patch
 
 import pytest
-from singer import metadata
+from singer import Catalog, CatalogEntry, Schema, metadata
 
 from tap_mysql import discover_utils
 
@@ -208,3 +208,61 @@ def test_failed_json_metadata_read_does_not_return_catalog_evidence():
             discover_utils.discover_catalog(
                 MagicMock(), detect_json_aliases=True, json_discovery_engine='mariadb',
             )
+
+
+def _catalog_entry(schema_name: str, table_name: str, col_name: str) -> CatalogEntry:
+    stream_id = f'{schema_name}-{table_name}'
+    return CatalogEntry(
+        table=table_name,
+        stream=table_name,
+        tap_stream_id=stream_id,
+        schema=Schema(
+            type='object',
+            properties={
+                'id': Schema(type=['null', 'integer'], inclusion='automatic'),
+                col_name: Schema(type=['null', 'string'], inclusion='available'),
+            },
+        ),
+        metadata=[
+            {'breadcrumb': [], 'metadata': {'database-name': schema_name, 'selected': True}},
+            {'breadcrumb': ['properties', 'id'], 'metadata': {
+                'selected': True, 'selected-by-default': True, 'inclusion': 'automatic',
+            }},
+            {'breadcrumb': ['properties', col_name], 'metadata': {
+                'selected': True, 'selected-by-default': True, 'inclusion': 'available',
+            }},
+        ],
+    )
+
+
+def test_resolve_catalog_matches_physical_schema_and_table_on_colliding_tap_stream_id():
+    """resolve_catalog must resolve sales-prod.orders even when sales.prod-orders appears first."""
+    sibling = _catalog_entry('sales', 'prod-orders', 'sku')
+    selected = _catalog_entry('sales-prod', 'orders', 'order_total')
+    assert sibling.tap_stream_id == selected.tap_stream_id == 'sales-prod-orders'
+
+    resolved = discover_utils.resolve_catalog(Catalog([sibling, selected]), [selected])
+
+    assert len(resolved.streams) == 1
+    assert resolved.streams[0].table == 'orders'
+    assert metadata.to_map(resolved.streams[0].metadata)[()]['database-name'] == 'sales-prod'
+    assert set(resolved.streams[0].schema.properties) == {'id', 'order_total'}
+
+
+def test_resolve_catalog_does_not_fall_back_to_colliding_sibling_when_selected_table_is_missing():
+    """If sales-prod.orders was dropped, resolve_catalog must not substitute sales.prod-orders."""
+    sibling = _catalog_entry('sales', 'prod-orders', 'sku')
+    selected = _catalog_entry('sales-prod', 'orders', 'order_total')
+
+    resolved = discover_utils.resolve_catalog(Catalog([sibling]), [selected])
+
+    assert resolved.streams == []
+
+
+def test_resolve_catalog_rejects_two_selected_tables_sharing_tap_stream_id():
+    """Non-binlog sync paths (INCREMENTAL/FULL_TABLE) must also fail fast on colliding selected stream IDs."""
+    first = _catalog_entry('sales', 'prod-orders', 'sku')
+    second = _catalog_entry('sales-prod', 'orders', 'order_total')
+
+    with pytest.raises(ValueError, match='Ambiguous tap_stream_id "sales-prod-orders"'):
+        discover_utils.resolve_catalog(Catalog([first, second]), [first, second])

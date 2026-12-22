@@ -445,8 +445,44 @@ def _with_live_column_types(saved_metadata, discovered_metadata, columns):
     return metadata.to_list(resolved)
 
 
+def _build_discovered_stream_index(
+    discovered_catalog: Catalog,
+) -> tuple[dict[tuple[str, str], CatalogEntry], bool]:
+    """Index discovered streams by physical (schema, table) once per catalog resolution."""
+    by_pair: dict[tuple[str, str], CatalogEntry] = {}
+    for stream in discovered_catalog.streams:
+        database_name = common.get_database_name(stream)
+        if database_name and stream.table:
+            by_pair[(database_name, stream.table)] = stream
+    return by_pair, bool(by_pair)
+
+
+def _find_discovered_stream(
+    discovered_catalog: Catalog,
+    catalog_entry: CatalogEntry,
+    discovered_by_pair: dict[tuple[str, str], CatalogEntry] | None = None,
+    has_physical_discovery: bool | None = None,
+) -> CatalogEntry | None:
+    """Match a selected catalog entry by physical (schema, table) before falling back to tap_stream_id."""
+    if discovered_by_pair is None or has_physical_discovery is None:
+        discovered_by_pair, has_physical_discovery = _build_discovered_stream_index(discovered_catalog)
+    database_name = common.get_database_name(catalog_entry)
+    table_name = catalog_entry.table
+    if database_name and table_name:
+        matched = discovered_by_pair.get((database_name, table_name))
+        if matched is not None:
+            return matched
+        # When live discovery carries physical (schema, table) identity and none match, the selected
+        # table does not exist; falling back to tap_stream_id would resolve a colliding sibling table.
+        if has_physical_discovery:
+            return None
+    return discovered_catalog.get_stream(catalog_entry.tap_stream_id)
+
+
 def resolve_catalog(discovered_catalog, streams_to_sync, decimal_target=None):
     result = Catalog(streams=[])
+    discovered_by_pair, has_physical_discovery = _build_discovered_stream_index(discovered_catalog)
+    seen_stream_ids: dict[str, tuple[str | None, str | None]] = {}
 
     # Iterate over the streams in the input catalog and match each one up
     # with the same stream in the discovered catalog.
@@ -454,13 +490,26 @@ def resolve_catalog(discovered_catalog, streams_to_sync, decimal_target=None):
         catalog_metadata = metadata.to_map(catalog_entry.metadata)
         replication_key = catalog_metadata.get((), {}).get('replication-key')
 
-        discovered_table = discovered_catalog.get_stream(catalog_entry.tap_stream_id)
+        discovered_table = _find_discovered_stream(
+            discovered_catalog, catalog_entry, discovered_by_pair, has_physical_discovery,
+        )
         database_name = common.get_database_name(catalog_entry)
 
         if not discovered_table:
             LOGGER.warning('Database %s table %s was selected but does not exist',
                            database_name, catalog_entry.table)
             continue
+
+        physical_pair = (database_name, catalog_entry.table)
+        prev_pair = seen_stream_ids.get(catalog_entry.tap_stream_id)
+        if prev_pair is not None and prev_pair != physical_pair:
+            raise ValueError(
+                f'Ambiguous tap_stream_id "{catalog_entry.tap_stream_id}" maps to multiple selected tables: '
+                f'{prev_pair[0]}.{prev_pair[1]} and {database_name}.{catalog_entry.table}. '
+                'Run import_config to refresh selection metadata, remove or rename one of the colliding '
+                'tables, or split them into separate taps.'
+            )
+        seen_stream_ids[catalog_entry.tap_stream_id] = physical_pair
 
         selected = {k for k, v in catalog_entry.schema.properties.items()
                     if common.property_is_selected(catalog_entry, k) or k == replication_key}

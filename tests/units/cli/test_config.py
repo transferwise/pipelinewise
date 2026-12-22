@@ -841,9 +841,16 @@ class TestConfig:
                 {
                     'replication_key': 'last_update',
                     'replication_method': 'INCREMENTAL',
+                    'source_schema': 'my_db',
+                    'table_name': 'table_one',
                     'tap_stream_id': 'my_db-table_one',
                 },
-                {'replication_method': 'LOG_BASED', 'tap_stream_id': 'my_db-table_two'},
+                {
+                    'replication_method': 'LOG_BASED',
+                    'source_schema': 'my_db',
+                    'table_name': 'table_two',
+                    'tap_stream_id': 'my_db-table_two',
+                },
             ]
         }
         assert cli.utils.load_json(json_files['tap_transformation_json']) == {'transformations': []}
@@ -964,9 +971,16 @@ class TestConfig:
                 {
                     'replication_key': 'last_update',
                     'replication_method': 'INCREMENTAL',
+                    'source_schema': 'my_db',
+                    'table_name': 'table_one',
                     'tap_stream_id': 'my_db-table_one',
                 },
-                {'replication_method': 'LOG_BASED', 'tap_stream_id': 'my_db-table_two'},
+                {
+                    'replication_method': 'LOG_BASED',
+                    'source_schema': 'my_db',
+                    'table_name': 'table_two',
+                    'tap_stream_id': 'my_db-table_two',
+                },
             ]
         }
         assert cli.utils.load_json(json_files['tap_transformation_json']) == {'transformations': []}
@@ -1208,3 +1222,110 @@ def test_import_rejects_misplaced_budget(tmp_path, placement):
             str(tmp_path / 'generated'),
             str(yaml_dir),
         )
+
+
+@pytest.mark.parametrize('tap_type', ['tap-mysql', 'tap-postgres', 'tap-yugabyte', 'tap-snowflake'])
+def test_generate_selection_includes_physical_schema_and_table_for_schema_taps(tap_type):
+    tap = {
+        'id': 'sql_tap',
+        'type': tap_type,
+        'db_conn': {'dbname': 'warehouse_db'},
+        'schemas': [{
+            'source_schema': 'sales-prod',
+            'target_schema': 'repl_sales_prod',
+            'tables': [{'table_name': 'orders', 'replication_method': 'LOG_BASED'}],
+        }],
+    }
+    selection = Config.generate_selection(tap)
+    assert len(selection) == 1
+    assert selection[0]['source_schema'] == 'sales-prod'
+    assert selection[0]['table_name'] == 'orders'
+
+
+@pytest.mark.parametrize('tap_type', ['tap-mongodb', 'tap-salesforce', 'tap-s3-csv'])
+def test_generate_selection_omits_physical_schema_for_non_schema_taps(tap_type):
+    tap = {
+        'id': 'other_tap',
+        'type': tap_type,
+        'db_conn': {'dbname': 'real_db'},
+        'schemas': [{
+            'source_schema': 'placeholder_schema',
+            'target_schema': 'repl_target',
+            'tables': [{'table_name': 'orders', 'replication_method': 'FULL_TABLE'}],
+        }],
+    }
+    selection = Config.generate_selection(tap)
+    assert len(selection) == 1
+    assert 'source_schema' not in selection[0]
+    assert 'table_name' not in selection[0]
+
+
+@pytest.mark.parametrize(
+    ('first_schema', 'first_table', 'second_schema', 'second_table'),
+    [
+        ('sales-prod', 'orders', 'sales', 'prod-orders'),
+        ('Sales-Prod', 'orders', 'sales', 'prod-orders'),
+    ],
+)
+def test_from_yamls_rejects_colliding_tap_stream_ids(
+    tmp_path, first_schema, first_table, second_schema, second_table
+):
+    yaml_dir = tmp_path / 'yaml'
+    yaml_dir.mkdir()
+    tap = {
+        'id': 'mysql_tap',
+        'name': 'MySQL tap',
+        'type': 'tap-mysql',
+        'target': 'test_target',
+        'db_conn': {},
+        'schemas': [
+            {
+                'source_schema': first_schema,
+                'target_schema': 'repl_first',
+                'tables': [{'table_name': first_table, 'replication_method': 'LOG_BASED'}],
+            },
+            {
+                'source_schema': second_schema,
+                'target_schema': 'repl_second',
+                'tables': [{'table_name': second_table, 'replication_method': 'LOG_BASED'}],
+            },
+        ],
+    }
+    (yaml_dir / 'tap_mysql.yml').write_text(json.dumps(tap), encoding='utf-8')
+    (yaml_dir / 'target_test.yml').write_text(json.dumps(_table_format_target()), encoding='utf-8')
+
+    with pytest.raises(InvalidConfigException, match='tap_stream_id'):
+        Config.from_yamls(str(tmp_path / 'runtime'), str(yaml_dir))
+
+
+def test_from_yamls_allows_single_hyphenated_table_and_writes_physical_selection(tmp_path):
+    yaml_dir = tmp_path / 'yaml'
+    yaml_dir.mkdir()
+    tap = {
+        'id': 'mysql_tap',
+        'name': 'MySQL tap',
+        'type': 'tap-mysql',
+        'target': 'test_target',
+        'db_conn': {'dbname': 'sales-prod'},
+        'schemas': [{
+            'source_schema': 'sales-prod',
+            'target_schema': 'repl_sales_prod',
+            'tables': [{'table_name': 'orders', 'replication_method': 'LOG_BASED'}],
+        }],
+    }
+    (yaml_dir / 'tap_mysql.yml').write_text(json.dumps(tap), encoding='utf-8')
+    (yaml_dir / 'target_test.yml').write_text(json.dumps(_table_format_target()), encoding='utf-8')
+
+    runtime_dir = tmp_path / 'runtime'
+    config = Config.from_yamls(str(runtime_dir), str(yaml_dir))
+    config.save()
+
+    selection_path = runtime_dir / 'test_target' / 'mysql_tap' / 'selection.json'
+    assert json.loads(selection_path.read_text(encoding='utf-8')) == {
+        'selection': [{
+            'tap_stream_id': 'sales-prod-orders',
+            'source_schema': 'sales-prod',
+            'table_name': 'orders',
+            'replication_method': 'LOG_BASED',
+        }]
+    }
