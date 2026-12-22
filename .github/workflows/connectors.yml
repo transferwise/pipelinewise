@@ -19,23 +19,21 @@ jobs:
       - name: Checking out repo
         uses: actions/checkout@v7
 
-      - name: Check if python changes are present
-        id: check
-        env:
-          GITHUB_REPO: ${{ github.repository }}
-          GITHUB_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        continue-on-error: true
-        run: ./scripts/ci_check_no_file_changes.sh python
-
       - name: Set up Python 3.12
         uses: actions/setup-python@v7
         with:
           python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            setup.py
+            singer-connectors/*/setup.py
+            singer-connectors/*/requirements.txt
+            singer-connectors/*/pre_requirements.txt
 
       - name: Check PipelineWise and all connectors are installable
         run: |
-          make pipelinewise_no_test_extras all_connectors
+          make pipelinewise_no_test_extras
+          make -j4 -Otarget all_connectors
 
   test_connector_units:
     name: Unit tests (${{ matrix.connector }})
@@ -87,6 +85,10 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            singer-connectors/tap-github/setup.py
+            singer-connectors/singer-python/setup.py
       - name: Install GitHub tap test dependencies
         run: |
           python -m venv singer-connectors/tap-github/venv
@@ -103,6 +105,11 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            singer-connectors/singer-python/setup.py
+            singer-connectors/transform-field/setup.py
+            singer-connectors/tap-mongodb/setup.py
       - name: Test vendored Singer
         run: make -C singer-connectors/singer-python venv lint unit_test
       - name: Test transformations

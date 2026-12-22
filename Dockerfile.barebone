@@ -11,7 +11,8 @@ RUN apt-get -qq update \
 
 COPY . /app
 
-RUN echo "setup pipelinewise" \
+RUN --mount=type=cache,target=/root/.cache/pip \
+    echo "setup pipelinewise" \
     && cd /app \
     && make pipelinewise_no_test_extras -e pw_acceptlicenses=y \
     && ln -s /root/.pipelinewise /app/.pipelinewise

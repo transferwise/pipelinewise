@@ -63,6 +63,14 @@ define install_connectors
     $(call make_connector,$1,singer-connectors/$1/)
 endef
 
+# Serialize editable installs of the shared singer-connectors/singer-python
+# checkout with an OS-owned flock so parallel `make -j` connector builds and
+# entrypoint batches do not race on setuptools' in-place *.egg-info metadata
+# and cannot leave stale locks behind after SIGKILL or container recreation.
+define install_singer_python
+	$(VENV_DIR)/$(1)/bin/python3 -c 'import fcntl, hashlib, os, subprocess, sys, tempfile; lock = os.path.join(tempfile.gettempdir(), "pw-singer-python-" + hashlib.sha256(os.path.realpath("singer-connectors/singer-python").encode()).hexdigest()[:16] + ".lock"); fd = open(lock, "a+"); fcntl.flock(fd, fcntl.LOCK_EX); raise SystemExit(subprocess.call([sys.executable, "-m", "pip", "install", "--use-pep517", "--upgrade", "-e", "singer-connectors/singer-python"]))'
+endef
+
 define make_connector
 	echo -e -n "$(RED)";
 	echo "  | WARNING. The license of some connectors are different than the default PipelineWise license.";
@@ -94,7 +102,8 @@ define make_connector
 	@test ! -s $(2)setup.py ||\
 		(echo "Installing the package..."\
 		&& echo -e "$(YELLOW)"\
-		&& $(VENV_DIR)/$(1)/bin/python3 -m pip install --use-pep517 --upgrade -e singer-connectors/singer-python -e $(2)\
+		&& $(call install_singer_python,$(1))\
+		&& $(VENV_DIR)/$(1)/bin/python3 -m pip install --use-pep517 --upgrade -e $(2)\
 		&& echo -e "$(RESET_COLOR)"\
 		&& echo -n "Package installation completed..."\
 		&& echo -e "$(OK_MSG)")
@@ -115,7 +124,8 @@ define make_pipelinewise
 	@echo -e -n "$(YELLOW)"
 	@echo "Installing the package..."
 	@echo -e "$(YELLOW)"
-	@$(VENV_DIR)/$(1)/bin/python3 -m pip install --use-pep517 --upgrade -e singer-connectors/singer-python -e $(2)$(PIP_ARGS)
+	@$(call install_singer_python,$(1))
+	@$(VENV_DIR)/$(1)/bin/python3 -m pip install --use-pep517 --upgrade -e $(2)$(PIP_ARGS)
 	@echo -e "$(RESET_COLOR)"
 	@echo -n "Package installation completed..."
 	@echo -e "$(OK_MSG)"
@@ -188,9 +198,13 @@ endif
 	@$(foreach var,$(connectors_list), $(call install_connectors,$(var));)
 	$(call print_execute_time,Connectors)
 
-all_connectors:
-	@echo "Installing all connectors..."
-	@$(foreach var,$(ALL_CONNECTORS), $(call install_connectors,$(var));)
+CONNECTOR_TARGETS := $(addprefix .install-connector-,$(ALL_CONNECTORS))
+
+.PHONY: $(CONNECTOR_TARGETS)
+$(CONNECTOR_TARGETS): .install-connector-%:
+	@$(call install_connectors,$*)
+
+all_connectors: $(CONNECTOR_TARGETS)
 	$(call print_execute_time,All connectors)
 
 list_all_connectors:

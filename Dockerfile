@@ -41,18 +41,20 @@ RUN arch="$(dpkg --print-architecture)" \
 COPY singer-connectors/ /app/singer-connectors/
 COPY Makefile /app
 
-RUN echo "setup connectors" \
+RUN --mount=type=cache,target=/root/.cache/pip \
+    echo "setup connectors" \
     && cd /app \
-    && if [ "$connectors" = "all" ]; then make all_connectors -e pw_acceptlicenses=y; fi\
+    && if [ "$connectors" = "all" ]; then make -j4 -Otarget all_connectors -e pw_acceptlicenses=y; fi \
     && if [ "$connectors" != "all" ] && [ "$connectors" != "none" ] && [ -n "$connectors" ]; then make connectors -e "pw_connector=$connectors" -e pw_acceptlicenses=y; fi
 
 COPY mbuffer.rc /etc/mbuffer.rc
 COPY . /app
 
-RUN echo "setup pipelinewise" \
+RUN --mount=type=cache,target=/root/.cache/pip \
+    echo "setup pipelinewise" \
     && cd /app \
-    && make pipelinewise_no_test_extras -e pw_acceptlicenses=y\
-    && make fastsync-yugabyte_no_test_extras -e pw_acceptlicenses=y\
+    && make pipelinewise_no_test_extras -e pw_acceptlicenses=y \
+    && make fastsync-yugabyte_no_test_extras -e pw_acceptlicenses=y \
     && ln -s /root/.pipelinewise /app/.pipelinewise \
     && if [ "$(dpkg --print-architecture)" = "arm64" ]; then \
         apt-mark manual libpq5 >/dev/null \
