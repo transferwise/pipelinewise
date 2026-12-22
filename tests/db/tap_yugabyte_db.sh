@@ -19,16 +19,34 @@ if [[ -z "${TAP_YUGABYTE_HOST}" || -z "${TAP_YUGABYTE_PORT}" || -z "${TAP_YUGABY
     exit 1
 fi
 
-# Create a password file for non-interactive connection. yugabyted ships only the
+# Create an isolated password file for non-interactive connection. yugabyted ships only the
 # bootstrap superuser, so the tap role and database have to be created here.
-PGPASSFILE=~/.pgpass
+PGPASSFILE="$(mktemp)"
+export PGPASSFILE
+trap 'rm -f "${PGPASSFILE}"' EXIT
 {
   echo "${TAP_YUGABYTE_HOST}:${TAP_YUGABYTE_PORT}:*:${TAP_YUGABYTE_SUPERUSER}:${TAP_YUGABYTE_SUPERUSER_PASSWORD}"
   echo "${TAP_YUGABYTE_HOST}:${TAP_YUGABYTE_PORT}:${TAP_YUGABYTE_DB}:${TAP_YUGABYTE_USER}:${TAP_YUGABYTE_PASSWORD}"
-} > ${PGPASSFILE}
-chmod 0600 ${PGPASSFILE}
+} > "${PGPASSFILE}"
+chmod 0600 "${PGPASSFILE}"
 
 PSQL_SUPER="psql -U ${TAP_YUGABYTE_SUPERUSER} -h ${TAP_YUGABYTE_HOST} -p ${TAP_YUGABYTE_PORT} -d ${TAP_YUGABYTE_SUPERUSER}"
+
+# Wait for YSQL TCP readiness before running DDL: yugabyted status can report
+# Running slightly before YSQL accepts TCP connections on a fresh start.
+YB_READY=0
+DEADLINE=$((SECONDS + 60))
+while (( SECONDS < DEADLINE )); do
+    if pg_isready -t 2 -h "${TAP_YUGABYTE_HOST}" -p "${TAP_YUGABYTE_PORT}" -U "${TAP_YUGABYTE_SUPERUSER}" -d "${TAP_YUGABYTE_SUPERUSER}" >/dev/null 2>&1; then
+        YB_READY=1
+        break
+    fi
+    sleep 1
+done
+if [ "${YB_READY}" != "1" ]; then
+    echo "ERROR: YugabyteDB YSQL ${TAP_YUGABYTE_HOST}:${TAP_YUGABYTE_PORT} did not accept TCP connections within 60s." >&2
+    exit 1
+fi
 
 # CREATE ROLE and CREATE DATABASE have no IF NOT EXISTS in YSQL, so both are guarded
 # to keep this script idempotent across container restarts.

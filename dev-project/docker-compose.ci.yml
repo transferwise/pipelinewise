@@ -1,0 +1,6 @@
+services:
+  pipelinewise:
+    environment:
+      PIPELINEWISE_CI_PIP_CACHE: "1"
+    volumes:
+      - ${PIPELINEWISE_PIP_CACHE_DIR}:/root/.cache/pip

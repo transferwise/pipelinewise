@@ -65,7 +65,23 @@ class TestFastSyncTapMySql(TestCase):
             'password': 'secret',
             'dbname': 'my_db',
         }
+        self._previous_signals = {
+            signum: signal.getsignal(signum) for signum in tap_mysql.CANCEL_SIGNALS
+        }
+        self._previous_signal_handlers = dict(tap_mysql._PREVIOUS_SIGNAL_HANDLERS)
+        self._previous_signal_owner_pid = tap_mysql._SIGNAL_HANDLER_OWNER_PID
+        self._previous_active_sources = set(tap_mysql._ACTIVE_MYSQL_SOURCES)
+        self.addCleanup(self._restore_signal_state)
         self.mysql = None
+
+    def _restore_signal_state(self):
+        tap_mysql._ACTIVE_MYSQL_SOURCES.clear()
+        tap_mysql._ACTIVE_MYSQL_SOURCES.update(self._previous_active_sources)
+        tap_mysql._PREVIOUS_SIGNAL_HANDLERS.clear()
+        tap_mysql._PREVIOUS_SIGNAL_HANDLERS.update(self._previous_signal_handlers)
+        tap_mysql._SIGNAL_HANDLER_OWNER_PID = self._previous_signal_owner_pid
+        for signum, handler in self._previous_signals.items():
+            signal.signal(signum, handler)
 
     def test_copy_table_mogrifies_only_the_structured_boundary(self):
         """Driver binding cannot reinterpret percent signs in export SQL."""
@@ -1175,11 +1191,19 @@ class TestFastSyncTapMySqlTerminationCancel(TestCase):
             'replica_host': 'replica.foo.com',
         }
         self.previous = {signum: signal.getsignal(signum) for signum in tap_mysql.CANCEL_SIGNALS}
+        self._previous_signal_handlers = dict(tap_mysql._PREVIOUS_SIGNAL_HANDLERS)
+        self._previous_signal_owner_pid = tap_mysql._SIGNAL_HANDLER_OWNER_PID
+        active_sources_patcher = patch.object(tap_mysql, '_ACTIVE_MYSQL_SOURCES', set())
+        active_sources_patcher.start()
+        self.addCleanup(active_sources_patcher.stop)
         self.addCleanup(self._restore_signals)
         self.mysql = FastSyncTapMySql(self.connection_config, lambda value: value)
         self.addCleanup(self.mysql.close_connections, silent=True)
 
     def _restore_signals(self):
+        tap_mysql._PREVIOUS_SIGNAL_HANDLERS.clear()
+        tap_mysql._PREVIOUS_SIGNAL_HANDLERS.update(self._previous_signal_handlers)
+        tap_mysql._SIGNAL_HANDLER_OWNER_PID = self._previous_signal_owner_pid
         for signum, handler in self.previous.items():
             signal.signal(signum, handler)
 
