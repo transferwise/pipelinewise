@@ -40,6 +40,42 @@ class S3CsvToPostgres(unittest.TestCase):
             'CHARACTER VARYING', tap_type_to_target_type('random-type', 'random-type')
         )
 
+    def test_tap_type_to_target_type_signed_and_default_integers(self):
+        for column_type in ('smallint(6)', 'smallint', None, ''):
+            self.assertEqual('SMALLINT NULL', tap_type_to_target_type('smallint', column_type))
+        for column_type in ('int(11)', 'int', None, ''):
+            self.assertEqual('INTEGER NULL', tap_type_to_target_type('int', column_type))
+        for column_type in ('bigint(20)', 'bigint', None, ''):
+            self.assertEqual('BIGINT NULL', tap_type_to_target_type('bigint', column_type))
+        for column_type in ('tinyint(4)', 'tinyint(3) unsigned', 'tinyint unsigned', None, ''):
+            self.assertEqual('SMALLINT NULL', tap_type_to_target_type('tinyint', column_type))
+        self.assertEqual('BOOLEAN', tap_type_to_target_type('tinyint', 'tinyint(1)'))
+        for column_type in ('mediumint(9)', 'mediumint(8) unsigned', 'mediumint unsigned', None, ''):
+            self.assertEqual('INTEGER NULL', tap_type_to_target_type('mediumint', column_type))
+
+    def test_tap_type_to_target_type_unsigned_integers_match_target_postgres(self):
+        for column_type in (
+            'smallint(5) unsigned',
+            'smallint unsigned',
+            'SMALLINT(5) UNSIGNED',
+            'smallint(5) unsigned zerofill',
+        ):
+            self.assertEqual('INTEGER NULL', tap_type_to_target_type('smallint', column_type))
+        for column_type in (
+            'int(10) unsigned',
+            'int unsigned',
+            'INT(10) UNSIGNED',
+            'int(10) unsigned zerofill',
+        ):
+            self.assertEqual('BIGINT NULL', tap_type_to_target_type('int', column_type))
+        for column_type in (
+            'bigint(20) unsigned',
+            'bigint unsigned',
+            'BIGINT(20) UNSIGNED',
+            'bigint(20) unsigned zerofill',
+        ):
+            self.assertEqual('CHARACTER VARYING', tap_type_to_target_type('bigint', column_type))
+
     @staticmethod
     def test_sync_table_runs_successfully_returns_true():
         assertions.assert_sync_table_returns_true_on_success(
