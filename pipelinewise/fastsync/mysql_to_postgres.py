@@ -31,6 +31,7 @@ def tap_type_to_target_type(mysql_type, mysql_column_type, *, is_key=False, post
     """Data type mapping from MySQL to Postgres"""
     if mysql_type in ('decimal', 'numeric'):
         return mysql_decimal_type(mysql_column_type, 'postgres', is_key=is_key, postgres_version=postgres_version)
+    is_unsigned = bool(mysql_column_type and 'unsigned' in mysql_column_type.lower())
     return {
         'char': 'CHARACTER VARYING',
         'varchar': 'CHARACTER VARYING',
@@ -54,13 +55,13 @@ def tap_type_to_target_type(mysql_type, mysql_column_type, *, is_key=False, post
         'mediumtext': 'CHARACTER VARYING',
         'longtext': 'CHARACTER VARYING',
         'enum': 'CHARACTER VARYING',
-        'int': 'INTEGER NULL',
+        'int': 'BIGINT NULL' if is_unsigned else 'INTEGER NULL',
         'tinyint': 'BOOLEAN'
         if mysql_column_type and mysql_column_type.startswith('tinyint(1)')
         else 'SMALLINT NULL',
-        'smallint': 'SMALLINT NULL',
+        'smallint': 'INTEGER NULL' if is_unsigned else 'SMALLINT NULL',
         'mediumint': 'INTEGER NULL',
-        'bigint': 'BIGINT NULL',
+        'bigint': 'CHARACTER VARYING' if is_unsigned else 'BIGINT NULL',
         'bit': 'BOOLEAN',
         'double': 'DOUBLE PRECISION',
         'float': 'DOUBLE PRECISION',
