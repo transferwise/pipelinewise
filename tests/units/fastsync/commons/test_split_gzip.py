@@ -196,3 +196,38 @@ class TestSplitGzipFile(TestCase):
         # Last chunk should be smaller
         with gzip.open(f'{self.filename}.part00006', 'rb') as f_read:
             self.assertEqual(f_read.read(), DATA_WITH_100_BYTES)
+
+    def test_close_marks_wrapper_as_closed(self):
+        """
+        Closing the wrapper closes the active chunk and marks the wrapper as closed
+        """
+        with split_gzip.SplitGzipFile(self.filename, 'wb', max_chunks=0) as f_write:
+            f_write.write(DATA_WITH_100_BYTES)
+
+        self.assertTrue(f_write.closed)
+        with self.assertRaises(ValueError):
+            f_write.write(DATA_WITH_100_BYTES)
+        with self.assertRaises(ValueError):
+            f_write.flush()
+
+        with gzip.open(self.filename, 'rb') as f_read:
+            self.assertEqual(f_read.read(), DATA_WITH_100_BYTES)
+
+        # Closing an already closed wrapper is a no-op
+        f_write.close()
+        self.assertTrue(f_write.closed)
+
+    def test_close_before_first_write_marks_wrapper_as_closed(self):
+        """
+        Closing a wrapper that has not opened a chunk yet marks it as closed and prevents later writes
+        """
+        f_write = split_gzip.SplitGzipFile(self.filename, 'wb', max_chunks=0)
+        f_write.flush()
+        f_write.close()
+
+        self.assertTrue(f_write.closed)
+        self.assertFalse(os.path.exists(self.filename))
+        with self.assertRaises(ValueError):
+            f_write.write(DATA_WITH_100_BYTES)
+        with self.assertRaises(ValueError):
+            f_write.flush()
